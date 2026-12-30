@@ -1841,8 +1841,11 @@ export default class ClaudeChat extends View {
       .children(rows)
       .when(isTyping, (el) => el.child(this.typing(c)))
       .when(hasCard, (el) => el.child(this.liveDialogCard(c, "chat")))
-      .when(Boolean(this.error), (el) => el.child(div().mt(10).px(12).py(8).rounded(12).bg(c.amberWash)
-        .text_color(c.text).text_size(12.5).child(this.error)))
+      .when(Boolean(this.error), (el) => el.child(v_flex().mt(10).gap(4).px(12).py(8).rounded(12).bg(c.amberWash)
+        .text_color(c.text).text_size(12.5).child(this.error)
+        .when(this.error.startsWith("Couldn't read the transcript"), (box) => box.child(h_flex().gap(4)
+          .child(div().text_color(c.meta).child(machineOf(this.terminal) ? "The link to that Mac may be slow; it keeps trying." : "It keeps trying."))
+          .child(this.link(c, "show-terminal", "Show the terminal meanwhile", () => this.toggleClaudeTerminal()))))))
       .child(div().h(1));
   }
 
