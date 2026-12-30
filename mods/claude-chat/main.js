@@ -82,12 +82,12 @@ const quotePath = (path) => (/[\s'"]/.test(path) ? `"${path.replace(/"/g, '\\"')
 const PALETTE = {
   light: {
     canvas: "#FFFFFF", header: "#F7F7F9", hairline: "#E5E5EA", text: "#1C1C1E", meta: "#8E8E93", faint: "#C7C7CC",
-    theirs: "#E9E9EB", blue: "#1F8AFF", teal: "#30B0C7", purple: "#AF52DE", blueRing: "#9CC8FF", field: "#FFFFFF", fieldBorder: "#D1D1D6",
+    theirs: "#E9E9EB", blue: "#1F8AFF", teal: "#30B0C7", purple: "#AF52DE", green: "#34C759", blueRing: "#9CC8FF", field: "#FFFFFF", fieldBorder: "#D1D1D6",
     press: "#EFEFF4", ringTrack: "#D1D1D6", code: "#F2F2F7", avatar: "#E9E9EB", red: "#E5484D", amber: "#FF9F0A", amberWash: "#FFF4E0",
   },
   dark: {
     canvas: "#000000", header: "#161618", hairline: "#2C2C2E", text: "#F2F2F7", meta: "#8E8E93", faint: "#48484A",
-    theirs: "#262628", blue: "#0A84FF", teal: "#40C8E0", purple: "#BF5AF2", blueRing: "#0A5BB8", field: "#1C1C1E", fieldBorder: "#3A3A3C",
+    theirs: "#262628", blue: "#0A84FF", teal: "#40C8E0", purple: "#BF5AF2", green: "#30D158", blueRing: "#0A5BB8", field: "#1C1C1E", fieldBorder: "#3A3A3C",
     press: "#1C1C1E", ringTrack: "#3A3A3C", code: "#1C1C1E", avatar: "#2C2C2E", red: "#FF6961", amber: "#FF9F0A", amberWash: "#33270F",
   },
 };
@@ -950,7 +950,7 @@ export default class ClaudeChat extends View {
     const compactButton = div().id("compact").flex_none().px(6).py(1).rounded(6).text_color(c.blue)
       .text_size(11).font_medium().cursor_pointer().hover((s) => s.bg(c.press)).tooltip("Summarize the chat so far to free up context")
       .on_click((_e, cx) => this.runCommand("/compact", cx)).child("Compact");
-    const contextColor = levelColor(contextPercent ?? 0, c, c.purple);
+    const contextColor = levelColor(contextPercent ?? 0, c, c.green);
     const contextRow = contextPercent === null ? null : v_flex().gap(5)
       .child(h_flex().items_baseline().gap(6)
         .child(div().text_size(17).font_semibold().text_color(contextColor).child(`${contextPercent}%`))
