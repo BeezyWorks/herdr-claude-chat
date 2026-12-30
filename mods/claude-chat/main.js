@@ -12,6 +12,7 @@ import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
+import { parseStatus, parsePluginMessage, splitPastes, linkTickets, collectTickets } from "./extras.js";
 import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
@@ -70,7 +71,11 @@ const PR_STATE_COLORS = {
   [PrState.Merged]: "#AF52DE", [PrState.Closed]: "#8E8E93", [PrState.Draft]: "#8E8E93", [PrState.Conflicts]: "#FF3B30",
   [PrState.Approved]: "#34C759", [PrState.ChangesRequested]: "#FF9F0A", [PrState.InReview]: "#0A84FF",
 };
-const CHUNK_LINES = 60;
+const CHUNK_BYTES = 6000000;
+// Prints how many bytes it read, then the text up to the last whole line from that offset; grows past a line longer than the size.
+const CHUNK_SCRIPT = 'open(F, "<:raw", $ARGV[0]) or die "$!\\n"; seek(F, $ARGV[1], 0); my $b = ""; my $n;'
+  + ' do { $n = read(F, my $more, $ARGV[2]); $b .= $more; } while ($n && rindex($b, "\\n") < 0);'
+  + ' my $i = rindex($b, "\\n"); my $out = $i < 0 ? "" : substr($b, 0, $i + 1); print length($out), "\\n", $out;';
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
@@ -86,10 +91,10 @@ const RAIL_HEADER_HEIGHT = 56;
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
-const MARKER_LINE = /^> (↩|❗|📌|📋|☑|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
+const MARKER_LINE = /^> (↩|❗|📌|📋|☑|🧭|✉️?|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
 const OPTION_LINE = /^> → ([^\n]+)\n?/gm;
 const splitMarkers = (text) => {
-  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null, updates: [] };
+  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null, updates: [], status: null, draftTo: null };
   const lead = [];
   let body = text;
   for (let match = body.match(MARKER_LINE); match; match = body.match(MARKER_LINE)) {
@@ -97,6 +102,11 @@ const splitMarkers = (text) => {
     if (match[1] === "❗") marks.isImportant = true;
     if (match[1] === "📌") marks.pin = match[2].trim() || "Pinned";
     if (match[1] === "❓") marks.isQuestion = true;
+    if (match[1] === "🧭") {
+      marks.status = match[2].trim() || "Status";
+      marks.pin = marks.pin ?? marks.status;
+    }
+    if (match[1].startsWith("✉")) marks.draftTo = match[2].trim() || "someone";
     if (match[1] === "☑") marks.updates = [...marks.updates, ...parseUpdates(match[2])];
     if (match[1] === "📋") {
       marks.card = match[2].trim() || "Findings";
@@ -155,6 +165,13 @@ const PREVIEW_LINE_HEIGHT = 18;
 const PROGRESS_BAR_WIDTH = 44;
 const FOLD_SPRING = { response: 380, damping: 0.86 };
 const FOLD_MOTION = { duration: 220, easing: "ease-out" };
+const CATCH_UP_PROMPT = "Catch me up: post one status card (\"> 🧭 Status\") with where we are, what's next, and what's waiting on me. Keep each part short.";
+const EXPLAIN_PROMPT = "Explain this more simply, in plain words.";
+const PLUGIN_OPTIONS = ["Approve", "Skip"];
+const TICKET_LIMIT = 12;
+const PASTE_PREVIEW_LINES = 4;
+const PASTE_PREVIEW_CHARS = 360;
+const PASTE_THUMB = 64;
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
@@ -250,6 +267,8 @@ export default class ClaudeChat extends View {
       this.suggestions = suggestions;
       if (isChanged) cx.notify();
     });
+    this.pastedImages = [];
+    this.draft.on("paste_other", (_e, cx) => this.pasteImage(cx));
     this.draft.on("submit", (_e, cx) => {
       if (this.isShiftDown) return this.draft.replace("\n");
       const picked = this.suggestions?.[this.suggestionIndex ?? 0];
@@ -429,7 +448,20 @@ export default class ClaudeChat extends View {
   }
 
   hasShelf() {
-    return (this.shelf?.prs.length ?? 0) + (this.shelf?.slack.length ?? 0) > 0;
+    return (this.shelf?.prs.length ?? 0) + (this.shelf?.slack.length ?? 0) + this.tickets().length > 0;
+  }
+
+  // Tickets mentioned in the chat, newest first, titled from a PR that names them or from how they were written.
+  tickets() {
+    const config = this.ticketConfig();
+    const items = this.transcript?.items ?? [];
+    if (!config || this.ticketCache?.count === items.length) return this.ticketCache?.list ?? [];
+    const texts = items.filter((i) => i.kind === ItemKind.Bubble || i.kind === ItemKind.User).map((i) => i.text ?? "");
+    const prTitles = new Map((this.shelf?.prs ?? []).filter((pr) => pr.ticket).map((pr) => [pr.ticket, pr.shortTitle]));
+    const list = collectTickets(texts, config).slice(0, TICKET_LIMIT)
+      .map((t) => ({ ...t, title: prTitles.get(t.id) ?? t.title, url: config.url.replace("{id}", t.id) }));
+    this.ticketCache = { count: items.length, list };
+    return list;
   }
 
   linksCard(c) {
@@ -456,8 +488,16 @@ export default class ClaudeChat extends View {
         .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(link.label ?? "Slack message"))
         .child(div().truncate().text_size(11).text_color(c.meta).child("Slack")));
     const section = (title) => div().px(10).pt(6).pb(2).text_size(10.5).font_semibold().text_color(c.meta).child(title.toUpperCase());
+    const ticketRow = (ticket) => row(`ticket-${ticket.id}`, ticket.url)
+      .child(div().flex_none().w(30).h(30).rounded(9).bg(`${c.purple}1F`).flex().items_center().justify_center()
+        .child(svg("mods/claude-chat/icons/ticket.svg").size(15).text_color(c.purple)))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(ticket.title ?? ticket.id))
+        .child(div().truncate().text_size(11).text_color(c.meta).child(ticket.title ? ticket.id : "Linear")));
+    const tickets = this.tickets();
     return v_flex().gap(2)
       .when(prs.length > 0, (el) => el.child(section("Pull requests")).children(prs.map(prRow)))
+      .when(tickets.length > 0, (el) => el.child(section("Tickets")).children(tickets.map(ticketRow)))
       .when(slack.length > 0, (el) => el.child(section("Slack")).children(slack.map(slackRow)));
   }
 
@@ -528,35 +568,23 @@ export default class ClaudeChat extends View {
 
   // Complete lines not yet parsed. A remote session's transcript is on its machine.
   async readNewLines(path) {
-    // A long session's transcript passes fs.readFile's 64 MB limit, so even a local one is read in pieces, only its new lines.
+    // A long session's transcript passes fs.readFile's 64 MB limit and hc exec's 8 MB output cap, so it comes over in
+    // pieces by byte offset, only what's new; each piece ends at a whole line.
     const machine = machineOf(this.terminal) || null;
     const collected = [];
     for (;;) {
-      const lines = await this.readChunk(machine, path, CHUNK_LINES);
-      collected.push(...lines);
-      this.linesRead += lines.length;
-      if (lines.length < CHUNK_LINES) return collected;
+      const { bytes, text } = await this.readChunk(machine, path);
+      if (bytes === 0) return collected;
+      this.bytesRead += bytes;
+      collected.push(...text.split("\n").slice(0, -1));
     }
   }
 
-  // hc exec keeps only the first 8 MB of output, so a long transcript comes over in pieces, smaller ones if a piece is cut.
-  async readChunk(machine, path, count) {
-    const script = 'tail -n "+$1" "$2" | head -n "$3"';
-    const args = ["-c", script, "chunk", String(this.linesRead + 1), path, String(count)];
-    const result = await exec("/bin/sh", args, { on: machine, timeout: 30000 }).catch((error) => ({ error }));
-    if (result.code && result.code !== 0) throw new Error(result.stderr.trim() || `tail exited ${result.code}`);
-    const isCut = Boolean(result.error) || /output cut/.test(result.stderr);
-    if (isCut && count > 1) {
-      const half = Math.floor(count / 2);
-      const first = await this.readChunk(machine, path, half);
-      if (first.length < half) return first;
-      this.linesRead += first.length;
-      const rest = await this.readChunk(machine, path, count - half);
-      this.linesRead -= first.length;
-      return [...first, ...rest];
-    }
-    if (isCut) throw result.error ?? new Error("a transcript line is larger than 8 MB");
-    return result.stdout.split("\n").slice(0, -1);
+  async readChunk(machine, path) {
+    const result = await exec("perl", ["-e", CHUNK_SCRIPT, path, String(this.bytesRead), String(CHUNK_BYTES)], { on: machine, timeout: 30000 });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || `reading the transcript exited ${result.code}`);
+    const newline = result.stdout.indexOf("\n");
+    return { bytes: Number(result.stdout.slice(0, newline)), text: result.stdout.slice(newline + 1) };
   }
 
   refresh(cx) {
@@ -579,7 +607,7 @@ export default class ClaudeChat extends View {
     if (path !== this.path) {
       this.path = path;
       this.transcript = emptyTranscript();
-      this.linesRead = 0;
+      this.bytesRead = 0;
       if (!machineOf(this.terminal)) this.watch(cx, path);
     }
     this.isLoading = true;
@@ -753,6 +781,52 @@ export default class ClaudeChat extends View {
       .when(isRecording, (el) => el
         .child(this.link(c, "voice-cancel", "Cancel", (cx) => this.cancelVoice(cx)))
         .child(this.link(c, "voice-done", "Done", (cx) => this.finishVoice(cx))));
+  }
+
+  // A paste with no text is usually a screenshot: save it as a file, and for a session on another Mac send it there too.
+  pasteImage(cx) {
+    const local = `${home()}/.config/herdr-app/data/claude-chat/pastes/paste-${Date.now()}.png`;
+    const script = [`set f to open for access POSIX file "${local}" with write permission`, "write (the clipboard as «class PNGf») to f", "close access f"];
+    cx.spawn(async (cx) => {
+      try {
+        await exec("/bin/sh", ["-c", 'mkdir -p "$(dirname "$1")"', "mkdir", local]);
+        const saved = await exec("osascript", script.flatMap((line) => ["-e", line]));
+        if (saved.code !== 0) throw new Error("the clipboard has no picture");
+        const sent = machineOf(this.terminal) ? await this.putOnMachine(local) : local;
+        const shown = await this.localImagePath(local);
+        this.pastedImages = [...this.pastedImages, { sent, shown }];
+        this.attach([sent], cx);
+      } catch (error) {
+        this.error = `Couldn't paste the image: ${error.message ?? error}`;
+        cx.notify();
+      }
+    });
+  }
+
+  async putOnMachine(path) {
+    const result = await hc(["put", this.terminal, path]);
+    if (result.code !== 0) throw new Error((result.stderr || result.stdout).trim() || "hc put failed");
+    return result.stdout.trim().split("\n").pop();
+  }
+
+  removePastedImage(image, cx) {
+    const value = this.draft.value();
+    const quoted = quotePath(image.sent);
+    this.draft.set_value(value.replace(`${quoted} `, "").replace(quoted, "").replace(/ {2,}/g, " "));
+    this.pastedImages = this.pastedImages.filter((p) => p !== image);
+    cx.notify();
+  }
+
+  pastedStrip(c) {
+    const value = this.draft.value();
+    const shown = this.pastedImages.filter((p) => value.includes(p.sent));
+    if (shown.length === 0) return null;
+    return h_flex().gap(8).px(4).children(shown.map((img, index) => div().relative().size(PASTE_THUMB).rounded(10).overflow_hidden()
+      .border_1().border_color(c.hairline)
+      .child(image(img.shown).size(PASTE_THUMB))
+      .child(div().id(`paste-x-${index}`).absolute().top(3).right(3).size(18).rounded(9).bg("#000000AA").flex().items_center().justify_center()
+        .cursor_pointer().tooltip("Remove").on_click((_e, cx) => this.removePastedImage(img, cx))
+        .child(svg("mods/claude-chat/icons/x.svg").size(11).text_color(MESSAGE_TEXT)))));
   }
 
   attach(paths, cx) {
@@ -936,6 +1010,20 @@ export default class ClaudeChat extends View {
       if (result.code !== 0) this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
       cx.notify();
     });
+  }
+
+  sendOrHold(text, cx) {
+    if (this.agent()?.status === "working") this.hold(text, cx);
+    else this.sendText(text, cx);
+  }
+
+  ticketConfig() {
+    if (this.ticketConfigLoaded) return this.ticketConfigValue;
+    this.ticketConfigLoaded = true;
+    readTextFile(`${home()}/.config/herdr-app/data/claude-chat/tickets.json`)
+      .then((text) => { this.ticketConfigValue = JSON.parse(text); })
+      .catch((error) => { if (!/No such file|not found/i.test(String(error))) console.log(`claude-chat: bad tickets.json: ${error}`); });
+    return null;
   }
 
   hold(text, cx) {
@@ -1156,7 +1244,7 @@ export default class ClaudeChat extends View {
   initHelper(cx) {
     this.helper = props().helper;
     this.transcript = emptyTranscript({ isSidechainKept: true });
-    this.linesRead = 0;
+    this.bytesRead = 0;
     this.expanded = new Set();
     this.imageSizes = new Map();
     this.firstShown = 0;
@@ -1333,6 +1421,7 @@ export default class ClaudeChat extends View {
       .filter((i) => i.kind === ItemKind.Bubble && !hidden.has(i.id))
       .map((i) => ({ item: i, ...splitMarkers(i.text) }))
       .filter((p) => p.pin)
+      .filter((p, index, all) => !p.status || all.slice(index + 1).every((later) => !later.status))
       .reverse();
   }
 
@@ -1441,6 +1530,7 @@ export default class ClaudeChat extends View {
         .when(Boolean(this.isUsageOpen), (el) => el.bg(`${c.blue}26`))
         .hover((s) => s.bg(this.isUsageOpen ? `${c.blue}33` : c.iconHover)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
+      .child(this.iconButton(c, "catch-up", "mods/claude-chat/icons/compass.svg", "Catch me up", false, (cx) => this.sendOrHold(CATCH_UP_PROMPT, cx)))
       .when(Boolean(this.activeCard()), (el) => el.child(this.progressButton(c, this.activeCard())))
       .when(this.waitingQuestions().length > 0, (el) => el.child(this.questionsButton(c)))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
@@ -1632,6 +1722,10 @@ export default class ClaudeChat extends View {
   mine(c, item, previous) {
     if (this.helper) return this.fromParent(c, item);
     if (this.answerIndex().answering.has(item.id)) return div();
+    const plugin = item.isPending || item.isHeld ? null : parsePluginMessage(item.text);
+    if (plugin) return this.pluginCard(c, item, plugin);
+    const pasted = splitPastes(item.text);
+    if (pasted) return this.pastedMessage(c, item, previous, pasted);
     const stamp = this.stamp(c, item, previous);
     const { quote, body } = splitReply(item.text);
     const isSettled = !item.isPending && !item.isHeld;
@@ -1770,15 +1864,17 @@ export default class ClaudeChat extends View {
     const { updates } = splitMarkers(item.text);
     if (updates.length > 0 && !body) return this.updateLine(c, item, updates);
     const question = isQuestion ? this.questionState(item) : null;
-    const card = splitMarkers(item.text).card;
+    const { card, status, draftTo } = splitMarkers(item.text);
     const bubble = card ? this.findingsCard(c, item, { title: card, body, options, question })
+      : status ? this.statusCard(c, item, status, body)
+      : draftTo ? this.draftCard(c, item, draftTo, body)
       : IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
       : div().max_w(this.bubbleWidth()).px(13).py(isProgress || isAside ? 6 : 8).rounded(18)
         .rounded_tl(isFirstBubble && !quote ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
         .bg(isImportant ? c.important : isAside || isProgress ? c.canvas : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
         .when(isAside || isProgress, (el) => el.border_1().border_color(c.hairline).opacity(0.75))
         .when(Boolean(question) && !question?.isAnswered, (el) => el.border_2().border_color(c.blue))
-        .child(TextView.markdown(`md-${item.id}`, body).selectable(true));
+        .child(TextView.markdown(`md-${item.id}`, linkTickets(body, this.ticketConfig())).selectable(true));
     const tag = (icon, color, label) => h_flex().gap(4).items_center().px(12).pb(3)
       .child(svg(icon).size(11).text_color(color))
       .child(div().text_size(10.5).font_semibold().text_color(color).child(label));
@@ -1791,7 +1887,8 @@ export default class ClaudeChat extends View {
         question.isAnswered ? "Answered" : "Waiting on you")))
       .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
-      .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
+      .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item))
+        .when(!card && !isProgress && !this.helper, (el) => el.child(this.explainButton(c, item))))
       .when(!card && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
       .when(!card && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
@@ -1949,6 +2046,97 @@ export default class ClaudeChat extends View {
       .child(footer);
   }
 
+  explainButton(c, item) {
+    const isShown = this.hoveredId === item.id;
+    return div().id(`explain-${item.id}`).flex_none().w(24).h(24).rounded(12).flex().items_center().justify_center()
+      .cursor_pointer().opacity(isShown ? 1 : 0).hover((s) => s.bg(c.press)).tooltip("Explain this more simply")
+      .on_click((_e, cx) => this.sendOrHold(`> ↩ ${snippetOf(item.text)}\n${EXPLAIN_PROMPT}`, cx))
+      .child(svg("mods/claude-chat/icons/lightbulb.svg").size(13).text_color(c.meta));
+  }
+
+  cardShell(c, { icon, tint, title, subtitle }) {
+    return v_flex().w(Math.min(this.bubbleWidth(), FINDINGS_CARD_WIDTH)).rounded(20).overflow_hidden().bg(c.theirs)
+      .child(h_flex().gap(10).items_center().px(14).pt(12).pb(10)
+        .child(div().flex_none().size(30).rounded(15).bg(tint).flex().items_center().justify_center()
+          .child(svg(icon).size(16).text_color(MESSAGE_TEXT)))
+        .child(v_flex().min_w(0)
+          .child(div().truncate().text_size(15).font_semibold().text_color(c.text).child(title))
+          .when(Boolean(subtitle), (el) => el.child(div().text_size(12).text_color(c.meta).child(subtitle)))));
+  }
+
+  statusCard(c, item, title, body) {
+    const { intro, sections } = parseStatus(body);
+    const tones = { "Where we are": c.blue, "What's next": c.teal, "Waiting on you": c.amber };
+    const section = (s, index) => v_flex().gap(3).px(14).py(10)
+      .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
+      .child(h_flex().gap(6).items_center()
+        .child(div().size(7).rounded(4).bg(tones[s.label] ?? c.meta))
+        .child(div().text_size(11.5).font_semibold().text_color(c.meta).child(s.label)))
+      .child(div().text_size(13.5).text_color(c.text).child(TextView.markdown(`st-${item.id}-${index}`, linkTickets(s.text || "Nothing right now.", this.ticketConfig())).selectable(true)));
+    return this.cardShell(c, { icon: "mods/claude-chat/icons/compass.svg", tint: c.teal, title, subtitle: clock(item.at) })
+      .when(Boolean(intro), (el) => el.child(div().px(14).pb(10).text_size(13.5).text_color(c.text).child(TextView.markdown(`sti-${item.id}`, intro).selectable(true))))
+      .child(v_flex().mx(6).mb(6).rounded(14).overflow_hidden().bg(c.field).children(sections.map(section)));
+  }
+
+  draftCard(c, item, to, body) {
+    const isCopied = this.copiedId === `draft-${item.id}`;
+    const action = (id, label, onClick, isPrimary) => div().id(id).flex_1().h(36).rounded(11).flex().items_center().justify_center()
+      .text_size(13.5).font_semibold().cursor_pointer().bg(isPrimary ? c.blue : c.field).text_color(isPrimary ? MESSAGE_TEXT : c.blue)
+      .hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)).child(label);
+    return this.cardShell(c, { icon: "mods/claude-chat/icons/mail.svg", tint: c.purple, title: `Draft to ${to}`, subtitle: "Nothing is sent until you say so" })
+      .child(div().mx(6).px(12).py(10).rounded(14).bg(c.field).text_size(13.5).text_color(c.text)
+        .child(TextView.markdown(`dr-${item.id}`, body).selectable(true)))
+      .child(h_flex().gap(8).p(8)
+        .child(action(`draft-copy-${item.id}`, isCopied ? "Copied" : "Copy", (cx) => {
+          cx.write_to_clipboard(body);
+          this.copiedId = `draft-${item.id}`;
+          cx.notify();
+          cx.timer.after(COPIED_MS, (cx) => { if (this.copiedId === `draft-${item.id}`) { this.copiedId = null; cx.notify(); } });
+        }, false))
+        .child(action(`draft-send-${item.id}`, "Send in Slack", (cx) => this.sendOrHold(`> ↩ ${snippetOf(item.text)}\nSend this draft to ${to} in Slack, as written.`, cx), true)));
+  }
+
+  pluginCard(c, item, plugin) {
+    const question = this.questionState(item);
+    const picked = question.answer ? splitReply(question.answer.text).body.trim() : null;
+    return v_flex().id(`row-${item.id}`).w_full().items_start().pt(12)
+      .child(h_flex().pl(12).pb(3).gap(5).items_center()
+        .child(svg("mods/claude-chat/icons/puzzle.svg").size(11).text_color(c.purple))
+        .child(div().text_size(11).font_medium().text_color(c.purple).child(`${plugin.plugin} plugin`))
+        .child(div().text_size(10.5).text_color(c.meta).child(`· ${clock(item.at)}`)))
+      .child(div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18).rounded_tl(6).bg(`${c.purple}1A`)
+        .border_1().border_color(question.isAnswered ? c.hairline : `${c.purple}55`)
+        .child(TextView.markdown(`plg-${item.id}`, linkTickets(plugin.body, this.ticketConfig())).selectable(true)))
+      .child(this.optionButtons(c, item, PLUGIN_OPTIONS, question.isAnswered, picked));
+  }
+
+  pastedMessage(c, item, previous, pasted) {
+    const stamp = this.stamp(c, item, previous);
+    const label = pasted.from ? `From ${pasted.from}` : "Pasted";
+    const quoteCard = (text, index) => {
+      const id = `${item.id}#paste${index}`;
+      const isOpen = this.expanded.has(id);
+      const lines = text.split("\n");
+      const isLong = lines.length > PASTE_PREVIEW_LINES || text.length > PASTE_PREVIEW_CHARS;
+      const shown = isLong && !isOpen ? `${lines.slice(0, PASTE_PREVIEW_LINES).join("\n").slice(0, PASTE_PREVIEW_CHARS)}…` : text;
+      return v_flex().id(`paste-${id}`).max_w(this.bubbleWidth()).gap(4).px(12).py(8).rounded(14).bg(c.theirs)
+        .border_l_2().border_color(c.purple)
+        .child(h_flex().gap(5).items_center()
+          .child(svg("mods/claude-chat/icons/quote-out.svg").size(11).text_color(c.purple))
+          .child(div().text_size(11).font_semibold().text_color(c.purple).child(label)))
+        .child(div().text_size(13).text_color(c.text).child(TextView.markdown(`pst-${id}-${isOpen}`, shown).selectable(true)))
+        .when(isLong, (el) => el.child(div().text_size(11.5).text_color(c.blue).cursor_pointer()
+          .on_click((_e, cx) => this.toggle(id, cx)).child(isOpen ? "Show less" : "Show all")));
+    };
+    return this.trackHover(v_flex().id(`row-${item.id}`).w_full().items_end().gap(4).pt(stamp ? 0 : 10), item)
+      .when(Boolean(stamp), (el) => el.child(stamp))
+      .when(Boolean(pasted.own), (el) => el.child(h_flex().items_center().gap(4).child(this.replyButton(c, item))
+        .child(div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18).rounded_br(6).bg(c.blue).text_color(MESSAGE_TEXT)
+          .children(pasted.own.split("\n").map((line) => div().child(line || " "))))))
+      .children(pasted.pastes.map(quoteCard))
+      .child(div().pt(1).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at)));
+  }
+
   // Another agent talking to this session, e.g. a helper's report: its own color and name, never your blue.
   agentBubble(c, item) {
     const helper = this.helpers().find((h) => h.agentId === item.agentId);
@@ -1997,6 +2185,10 @@ export default class ClaudeChat extends View {
         continue;
       }
       if (item.kind !== ItemKind.User) continue;
+      if (parsePluginMessage(item.text)) {
+        open.push({ item, snippet: snippetOf(item.text), options: PLUGIN_OPTIONS });
+        continue;
+      }
       const { quote, body } = splitReply(item.text);
       const question = [...open].reverse().find((q) => !answerOf.has(q.item.id)
         && (sameSnippet(quote, q.snippet) || (!quote && q.options.includes(body.trim()))));
@@ -2018,7 +2210,7 @@ export default class ClaudeChat extends View {
 
   questionState(item) {
     const snippet = snippetOf(item.text);
-    const { options } = splitMarkers(item.text);
+    const options = item.kind === ItemKind.User ? PLUGIN_OPTIONS : splitMarkers(item.text).options;
     const answer = this.answerIndex().answerOf.get(item.id) ?? null;
     const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id) || this.isCardSuperseded(item);
     return { isAnswered: Boolean(answer) || isDismissed, answer, snippet, options };
@@ -2060,8 +2252,12 @@ export default class ClaudeChat extends View {
 
   questions() {
     return (this.transcript?.items ?? [])
-      .filter((i) => i.kind === ItemKind.Bubble && splitMarkers(i.text).isQuestion)
-      .map((item) => ({ item, ...splitMarkers(item.text), ...this.questionState(item) }));
+      .filter((i) => (i.kind === ItemKind.Bubble && splitMarkers(i.text).isQuestion) || (i.kind === ItemKind.User && parsePluginMessage(i.text)))
+      .map((item) => {
+        const plugin = item.kind === ItemKind.User ? parsePluginMessage(item.text) : null;
+        const marks = plugin ? { body: plugin.body, options: PLUGIN_OPTIONS } : splitMarkers(item.text);
+        return { item, ...marks, ...this.questionState(item), options: marks.options };
+      });
   }
 
   waitingQuestions() {
@@ -2280,6 +2476,7 @@ export default class ClaudeChat extends View {
         .child(div().flex_1().child(`${name} needs an answer in the terminal`))
         .child(div().font_medium().text_color(c.blue).child("Open"))))
       .when(suggestions.length > 0, (el) => el.child(suggestionList))
+      .when(Boolean(this.pastedStrip(c)), (el) => el.child(this.pastedStrip(c)))
       .when(Boolean(this.replyTo), (el) => el.child(h_flex().id("replying").gap(8).px(12).py(6).rounded(14).items_center()
         .bg(c.field).border_1().border_color(c.hairline)
         .child(svg("mods/claude-chat/icons/reply.svg").size(13).text_color(c.blue))
