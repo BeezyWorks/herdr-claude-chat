@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { terminals, panes, run, shared, setShared, appHome, home, checking } from "herdr";
+import { terminals, panes, run, shared, setShared, appHome, home, checking, exec } from "herdr";
 import * as fs from "fs/promises";
 
 // The open-chat hook labels each new Claude session's terminal claude.chat=open, on whichever machine it runs.
@@ -20,6 +20,7 @@ export default class AutoOpen extends View {
   init(_props, cx) {
     this.zooming = new Map();
     if (checking()) return;
+    exec("hostname", []).then((r) => { this.host = r.stdout.trim(); }).catch((error) => console.log(`claude-chat-auto: no hostname: ${error}`));
     this.beat();
     cx.timer.every(HEARTBEAT_MS, () => this.beat());
     cx.timer.every(CHECK_MS, () => this.check());
@@ -59,7 +60,7 @@ export default class AutoOpen extends View {
         this.zooming.set(pane.tab, 0);
         continue;
       }
-      run("pane.split", { direction: "right", pane: pane.pane, mod: "claude-chat", props: { terminal: terminal.address } });
+      run("pane.split", { direction: "right", pane: pane.pane, mod: "claude-chat", props: { terminal: terminal.address, ...(terminal.address.includes("/") || !this.host ? {} : { host: this.host }) } });
       this.zooming.set(pane.tab, 0);
     }
     setShared(OPENED_KEY, next);
@@ -70,6 +71,7 @@ export default class AutoOpen extends View {
     if (chat || tries >= ZOOM_TRIES) this.zooming.delete(tab);
     else this.zooming.set(tab, tries + 1);
     if (chat && !chat.zoomed) run("pane.zoom", { pane: chat.pane });
+    if (chat && !chat.focused) run("pane.focus", { pane: chat.pane });
   }
 
   render() {

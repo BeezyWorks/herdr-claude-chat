@@ -34,13 +34,28 @@ const COMPUTER_COLORS_KEY = "zen.computerColors";
 const TAB_FOLDER_KEY = "tab.kinds";
 const FOLDERS_KEY = "zen.folders";
 const META_FOLDER_COLOR = "#6b7a2a";
-// Another Mac's window can open this chat on our session as "air/t12"; here that session is just "t12".
+// The Mac that opens a chat names the session its own way: "air/t12" from here is just "t12" on the Air, and the
+// Air's "t12" is "air/t12" here. Resolve to this window's name for it.
 const localAddress = (address) => {
-  if (!address?.includes("/")) return address ?? null;
+  if (!address) return null;
   const all = terminals();
-  const bare = address.split("/")[1];
-  return !all.some((t) => t.address === address) && all.some((t) => t.address === bare) ? bare : address;
+  if (all.some((t) => t.address === address)) return address;
+  const bare = address.includes("/") ? address.split("/")[1] : address;
+  if (all.some((t) => t.address === bare)) return bare;
+  const remote = all.filter((t) => t.address.endsWith(`/${bare}`) && t.labels?.["claude.chat"] === "open");
+  return remote.length === 1 ? remote[0].address : address;
 };
+const hostKey = (host) => (host ?? "").toLowerCase().replace(/\.local$/, "");
+
+// When the opener said which Mac the session is on, that settles it even where a short name also exists here.
+async function addressOnHost(address, host) {
+  const own = await exec("hostname", []).catch(() => null);
+  if (!own || hostKey(own.stdout.trim()) === hostKey(host)) return null;
+  const listed = await hc(["machine", "ls"]).catch(() => null);
+  const machines = listed?.code === 0 ? JSON.parse(listed.stdout).machines ?? [] : [];
+  const machine = machines.find((m) => hostKey(m.host) === hostKey(host) || hostKey(m.target) === hostKey(host));
+  return machine ? `${machine.name}/${address.split("/").at(-1)}` : null;
+}
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : "");
 const tidyComputerName = (name) => name.trim().replace(/^.*[’']s\s+/, "");
 const modelOf = (id) => MODELS.find((m) => String(id ?? "").includes(m.key)) ?? UNKNOWN_MODEL;
@@ -141,6 +156,14 @@ const clock = (at) => {
 export default class ClaudeChat extends View {
   init(_props, cx) {
     this.terminal = localAddress(props()?.terminal);
+    if (props()?.host && !checking()) {
+      addressOnHost(props().terminal, props().host).then((address) => {
+        if (!address || address === this.terminal) return;
+        this.terminal = address;
+        this.path = null;
+        this.isHostResolved = true;
+      }).catch((error) => console.log(`claude-chat: couldn't place the session's Mac: ${error}`));
+    }
     this.pending = [];
     this.held = [];
     this.size = { width: 600, height: 800 };
@@ -211,6 +234,7 @@ export default class ClaudeChat extends View {
     cx.timer.every(500, (cx) => {
       this.saveDraft();
       this.takeSheetRequest(cx);
+      this.focusDraftWhenPaneFocused();
       if (this.voice?.state === "recording") cx.notify();
     });
     cx.timer.every(HELD_CHECK_MS, (cx) => { this.releaseHeld(cx); this.watchDialog(cx); if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
@@ -353,6 +377,15 @@ export default class ClaudeChat extends View {
       .when(slack.length > 0, (el) => el.child(section("Slack")).children(slack.map(slackRow)));
   }
 
+  // Focusing the chat's pane (opening it, switching to its tab) puts the cursor in the message box, ready to type.
+  focusDraftWhenPaneFocused() {
+    const all = panes();
+    const tab = all.find((p) => p.terminal === this.terminal)?.tab;
+    const isFocused = all.some((p) => p.tab === tab && p.mod === "claude-chat" && p.focused);
+    if (isFocused && !this.wasPaneFocused) this.draft.focus();
+    this.wasPaneFocused = isFocused;
+  }
+
   takeSheetRequest(cx) {
     const requests = shared(OPEN_SHEET_KEY) ?? {};
     if (!(this.terminal in requests)) return;
@@ -420,7 +453,7 @@ export default class ClaudeChat extends View {
   }
 
   refresh(cx) {
-    const resolved = localAddress(this.terminal);
+    const resolved = this.isHostResolved ? this.terminal : localAddress(this.terminal);
     if (resolved !== this.terminal) {
       this.terminal = resolved;
       this.path = null;
