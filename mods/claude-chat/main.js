@@ -38,6 +38,8 @@ const modelOf = (id) => MODELS.find((m) => String(id ?? "").includes(m.key)) ?? 
 const BUBBLE_SHARE = 0.78;
 const REFRESH_FALLBACK_MS = 4000;
 const SHELF_REFRESH_MS = 60000;
+const SHELF_HEIGHT = 35;
+const SHELF_OPEN_KEY = "claude-chat.shelf-open";
 const SHELF_PR_LIMIT = 3;
 const SHELF_SLACK_LIMIT = 2;
 const PR_STATE_COLORS = {
@@ -51,6 +53,8 @@ const SUGGESTION_LIMIT = 7;
 const HEADER_HEIGHT = 48;
 const SHEET_SHARE = 0.62;
 const SHEET_MS = 240;
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const USAGE_SHEET_HEIGHT = 470;
 const SHEET_BAR_HEIGHT = 34;
 const SHEETS_KEY = "claude-chat.sheets";
 const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
@@ -137,10 +141,16 @@ export default class ClaudeChat extends View {
       const suggestions = matchCommands(this.commands, value).slice(0, SUGGESTION_LIMIT);
       const isChanged = hasText !== this.hasDraft || suggestions.length > 0 || (this.suggestions?.length ?? 0) > 0;
       this.hasDraft = hasText;
+      if (suggestions.map((x) => x.name).join() !== (this.suggestions ?? []).map((x) => x.name).join()) this.suggestionIndex = 0;
       this.suggestions = suggestions;
       if (isChanged) cx.notify();
     });
-    this.draft.on("submit", (_e, cx) => (this.isShiftDown ? this.draft.replace("\n") : this.submit(cx)));
+    this.draft.on("submit", (_e, cx) => {
+      if (this.isShiftDown) return this.draft.replace("\n");
+      const picked = this.suggestions?.[this.suggestionIndex ?? 0];
+      if (picked && this.draft.value().trim() !== `/${picked.name}`) return this.complete(picked, cx);
+      return this.submit(cx);
+    });
     this.keys = cx.focus_handle();
     if (checking()) return;
     if (!this.terminal) {
@@ -270,9 +280,18 @@ export default class ClaudeChat extends View {
     });
   }
 
+  hasShelf() {
+    return (this.shelf?.prs.length ?? 0) + (this.shelf?.slack.length ?? 0) > 0;
+  }
+
+  isShelfOpen() {
+    return shared(SHELF_OPEN_KEY) !== false;
+  }
+
   shelfRow(c) {
     const { prs, slack } = this.shelf ?? { prs: [], slack: [] };
     if (prs.length === 0 && slack.length === 0) return null;
+    const isOpen = this.isShelfOpen();
     const chip = (id, url, tip) => h_flex().id(id).flex_none().gap(6).items_center().h(24).px(8).rounded(12)
       .bg(c.press).cursor_pointer().hover((s) => s.bg(c.hairline)).tooltip(tip).on_click(() => openUrl(url));
     const prChip = (pr) => {
@@ -288,9 +307,11 @@ export default class ClaudeChat extends View {
     const slackChip = (link) => chip(`slack-${link.url}`, link.url, link.url)
       .child(svg("mods/claude-chat/icons/message-square.svg").size(12).text_color(c.meta))
       .child(div().max_w(200).truncate().text_size(11.5).text_color(c.text).child(link.label ?? "Slack message"));
-    return h_flex().id("shelf").flex_none().gap(6).px(12).py(5).items_center().overflow_x_scroll()
-      .bg(c.header).border_b(1).border_color(c.hairline)
-      .children([...prs.map(prChip), ...slack.map(slackChip)]);
+    return div().id("shelf-wrap").flex_none().overflow_hidden().h(isOpen ? SHELF_HEIGHT : 0)
+      .transition("height", { duration: SHEET_MS, easing: "ease-out" })
+      .child(h_flex().id("shelf").h(SHELF_HEIGHT).gap(6).px(12).items_center().overflow_x_scroll()
+        .bg(c.header).border_b(1).border_color(c.hairline)
+        .children([...prs.map(prChip), ...slack.map(slackChip)]));
   }
 
   // Complete lines not yet parsed. A remote session's transcript is on its machine, so only the new tail comes over.
@@ -385,7 +406,19 @@ export default class ClaudeChat extends View {
     return content.height === 0 || offset.y + viewport.height >= content.height - 40;
   }
 
+  runCommand(text, cx) {
+    this.setUsageOpen(false, cx);
+    if (this.agent()?.status === "working") {
+      this.held.push({ id: `held-${Date.now()}`, text, at: new Date().toISOString() });
+      this.scrollToEnd();
+      cx.notify();
+      return;
+    }
+    this.sendText(text, cx);
+  }
+
   complete(command, cx) {
+    this.suggestionIndex = 0;
     this.draft.set_value(`/${command.name} `);
     this.suggestions = [];
     this.draft.focus();
@@ -833,6 +866,9 @@ export default class ClaudeChat extends View {
       .child(h_flex().id("usage-button").flex_none().gap(6).items_center().pl(8).rounded(16).cursor_pointer()
         .hover((s) => s.bg(c.press)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
+      .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "shelf-toggle", "mods/claude-chat/icons/git-pull-request.svg",
+        this.isShelfOpen() ? "Hide pull requests and links" : "Show pull requests and links", this.isShelfOpen(),
+        (cx) => { setShared(SHELF_OPEN_KEY, !this.isShelfOpen()); cx.notify(); })))
       .child(this.iconButton(c, "new-shell", "mods/claude-chat/icons/square-terminal.svg", "Shell in this folder",
         Boolean(this.shell && this.openSheetId(this.shell)), (cx) => this.toggleShell(cx)))
       .child(this.iconButton(c, "under-the-hood", "mods/claude-chat/icons/eye.svg", "Under the hood: the real terminal",
@@ -859,7 +895,7 @@ export default class ClaudeChat extends View {
       .bg("#00000033").opacity(isDropped ? 1 : 0).transition("opacity", SHEET_MS)
       .on_click((_e, cx) => this.setUsageOpen(false, cx));
     const sheet = div().absolute().left(0).right(0).top(HEADER_HEIGHT).overflow_hidden()
-      .h(isDropped ? 340 : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
+      .h(isDropped ? USAGE_SHEET_HEIGHT : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
       .child(this.usageCard(c));
     return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
   }
@@ -877,36 +913,48 @@ export default class ClaudeChat extends View {
       if (!ms) return "";
       const date = new Date(ms);
       const isToday = date.toDateString() === new Date().toDateString();
-      const day = isToday ? "today" : date.toLocaleDateString("en-US", { weekday: "long" });
+      const day = isToday ? "today" : WEEKDAYS[date.getDay()];
       return `Resets ${day} at ${clock(date.toISOString())}`;
     };
     const tokens = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : String(n));
+    const bar = (percent, color) => div().relative().w_full().h(6).rounded(3).bg(c.ringTrack)
+      .child(div().absolute().left(0).top(0).bottom(0).rounded(3).bg(color).w(`${Math.max(0, Math.min(100, percent))}%`));
     const row = (label, window, normal) => {
       const color = levelColor(window.percent, c, normal);
-      return h_flex().gap(10).items_center()
-        .child(div().flex_none().w(10).h(10).rounded(5).bg(color))
-        .child(v_flex().flex_1().min_w(0)
-          .child(div().text_size(13).font_medium().text_color(c.text).child(label))
-          .child(div().text_size(11.5).text_color(c.meta).child(resets(window.resetsAt))))
-        .child(h_flex().items_baseline().gap(1)
-          .child(div().text_size(22).font_semibold().text_color(c.text).child(String(window.percent)))
-          .child(div().text_size(12).font_medium().text_color(c.meta).child("%")));
+      return v_flex().gap(5)
+        .child(h_flex().items_baseline().gap(6)
+          .child(div().text_size(17).font_semibold().text_color(color).child(`${window.percent}%`))
+          .child(div().text_size(13).font_medium().text_color(c.text).child(label)))
+        .child(bar(window.percent, color))
+        .child(div().text_size(11).text_color(c.meta).child(resets(window.resetsAt)));
     };
+    const contextPercent = usage?.contextSize ? Math.round((usage.contextTokens / usage.contextSize) * 100) : null;
+    const compactButton = div().id("compact").flex_none().px(10).py(3).rounded(10).bg(c.blue).text_color(MESSAGE_TEXT)
+      .text_size(11.5).font_medium().cursor_pointer().hover((s) => s.opacity(0.85))
+      .on_click((_e, cx) => this.runCommand("/compact", cx)).child("Compact");
+    const contextRow = contextPercent === null ? null : v_flex().gap(5)
+      .child(h_flex().items_center().gap(6)
+        .child(div().text_size(17).font_semibold().text_color(levelColor(contextPercent, c, c.text)).child(`${contextPercent}%`))
+        .child(div().flex_1().text_size(13).font_medium().text_color(c.text).child("Context used"))
+        .child(compactButton))
+      .child(bar(contextPercent, levelColor(contextPercent, c, c.meta)))
+      .child(div().text_size(11).text_color(c.meta)
+        .child(`${tokens(usage.contextTokens)} of ${tokens(usage.contextSize)} tokens. Compacting summarizes the chat so far to free it up.`));
     const footnote = (label, value) => v_flex().flex_1().px(12).py(9).rounded(12).bg(c.canvas)
       .child(div().text_size(11).text_color(c.meta).child(label))
       .child(div().text_size(14).font_semibold().text_color(c.text).child(value));
     const content = !usage?.fiveHour
       ? div().py(6).text_size(12.5).text_color(c.meta).child("Your usage shows up after the next reply.")
       : v_flex().gap(14)
-        .child(h_flex().gap(16).items_center()
+        .child(h_flex().gap(18).items_center()
           .child(this.rings(c, 84))
-          .child(v_flex().flex_1().gap(12)
-            .child(row("Current session", usage.fiveHour, c.teal))
-            .child(row("This week", usage.week, c.blue))))
+          .child(v_flex().flex_1().min_w(0).gap(14)
+            .child(row("of this 5-hour session", usage.fiveHour, c.teal))
+            .child(row("of this week", usage.week, c.blue))))
+        .when(Boolean(contextRow), (el) => el.child(contextRow))
         .child(h_flex().gap(8)
           .child(footnote("Tokens this chat", formatTokens(chatTokens(this.transcript).total)))
-          .when(usage.cost !== null, (el) => el.child(footnote("Cost", `$${usage.cost.toFixed(2)}`)))
-          .when(Boolean(usage.contextSize), (el) => el.child(footnote("Context", `${tokens(usage.contextTokens)} / ${tokens(usage.contextSize)}`))));
+          .when(usage.cost !== null, (el) => el.child(footnote("Cost this chat", `$${usage.cost.toFixed(2)}`))));
     return v_flex().w_full().px(18).pt(14).pb(10).gap(12).rounded_bl(22).rounded_br(22).bg(c.canvas)
       .border_b(1).border_color(c.hairline)
       .child(h_flex().items_center()
@@ -1151,8 +1199,9 @@ export default class ClaudeChat extends View {
       .child("+");
     const suggestionList = v_flex().px(6).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
       .children(suggestions.map((command, index) => h_flex().id(`cmd-${command.name}`).gap(10).items_center()
-        .px(10).py(6).rounded(9).cursor_pointer().bg(index === 0 ? c.press : c.field).hover((s) => s.bg(c.press))
-        .on_click((_e, cx) => this.complete(command, cx))
+        .px(10).py(6).rounded(9).cursor_pointer().bg(index === (this.suggestionIndex ?? 0) ? c.press : c.field)
+        .on_hover((isHovered, cx) => { if (isHovered && this.suggestionIndex !== index) { this.suggestionIndex = index; cx.notify(); } })
+        .on_mouse_down("left", (_e, cx) => { this.complete(command, cx); cx.stop_propagation(); })
         .child(div().flex_none().text_size(13).font_medium().text_color(c.text).child(`/${command.name}`))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.meta).child(command.description))
         .child(div().flex_none().text_size(10.5).text_color(c.faint).child(command.source))));
@@ -1182,8 +1231,20 @@ export default class ClaudeChat extends View {
           this.draft.replace("\n");
           cx.stop_propagation();
         }
-        if (e.key === "tab" && (this.suggestions?.length ?? 0) > 0) {
-          this.complete(this.suggestions[0], cx);
+        const count = this.suggestions?.length ?? 0;
+        if (count > 0 && (e.key === "up" || e.key === "down")) {
+          const step = e.key === "down" ? 1 : -1;
+          this.suggestionIndex = ((this.suggestionIndex ?? 0) + step + count) % count;
+          cx.stop_propagation();
+          cx.notify();
+        }
+        if (count > 0 && e.key === "escape") {
+          this.suggestions = [];
+          cx.stop_propagation();
+          cx.notify();
+        }
+        if (count > 0 && e.key === "tab") {
+          this.complete(this.suggestions[this.suggestionIndex ?? 0], cx);
           cx.stop_propagation();
         }
       })
