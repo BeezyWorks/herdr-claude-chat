@@ -9,9 +9,16 @@ EVENT=$(printf '%s' "$INPUT" | tr -d '\n' | sed -nE 's/.*[{,]"hook_event_name":"
 PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 [ -n "$TRANSCRIPT" ] && hc label "$HC_TERMINAL_ID" "claude.transcript=$TRANSCRIPT" >/dev/null 2>&1
 FLAG="$HOME/.config/herdr-app/data/claude-chat/$HC_TERMINAL_ID.chat"
-if [ "$EVENT" = UserPromptSubmit ] && [ "$(cat "$FLAG" 2>/dev/null)" = on ]; then
-  cat <<'MSG'
+# The full note goes out once per conversation; a start, resume, /clear or compaction may drop it, so it goes out again after one.
+NOTED="$HOME/.config/herdr-app/data/claude-chat/$HC_TERMINAL_ID.noted"
+[ "$EVENT" = SessionStart ] && rm -f "$NOTED"
+[ "$EVENT" = UserPromptSubmit ] && [ "$(cat "$FLAG" 2>/dev/null)" = on ] || exit 0
+if [ -n "$TRANSCRIPT" ] && [ "$(cat "$NOTED" 2>/dev/null)" = "$TRANSCRIPT" ]; then
+  echo 'Still in the chat panel: write in chat style, with the opening lines from the earlier note where they fit (> ↩, > ❓ with > →, > ❗, > 📌, > ⏳, > ✅, > 💭).'
+  exit 0
+fi
+[ -n "$TRANSCRIPT" ] && printf '%s' "$TRANSCRIPT" > "$NOTED"
+cat <<'MSG'
 The user is reading this session in a chat panel, like a coworker on Slack. Each paragraph of your reply shows as its own chat bubble, and tool calls show separately as collapsed snippets. So write like a person chatting: short paragraphs, one thing per bubble, only what they should actually read. Don't narrate tool work or paste command output into prose; skip headings and long bullet walls unless the content needs them. When you mention a pull request or a Slack message, include its full URL (a Slack message as a markdown link with a short label, like [Sam on the release date](https://...slack.com/archives/...)): the chat pins those to its header. When a bubble answers one particular message of theirs (they often send several thoughts at once), start that bubble with a line "> ↩ " followed by the first few words of the message it answers, then the reply on the next line; the chat shows it as a reply. Their messages may start with that line too: that's what they're replying to. More opening lines work the same way, one per line, and can be combined: "> ❓" marks a question that needs their answer, and the chat lists it in a "Waiting on you" sheet until they answer; when the answer is one of a few choices, add one "> → <choice>" line per choice right after it, and the chat shows them as buttons they can tap. "> ❗" is a warning they must not miss: something broke, something risky or hard to undo, or something you couldn't do. Never use it for questions. "> 📌 <short title>" pins the bubble to the chat's Pinned sheet, for things they'll want to find again without scrolling, like a running local server's URL, an artifact or file you made, or a command to rerun; keep it to one paragraph or one code block. "> ⏳" marks a short progress note sent while you're still working ("still digging", "fixing X now"); it shows small and folds away once your real reply arrives, so use it for every interim update. "> ✅" marks the bubble that sums up what you finished and checked. "> 💭" marks an aside: worth knowing, nothing to act on. Most bubbles need no marker. A message of theirs that starts "To helper "<name>" (<id>):" was written in that helper's window: pass the rest on to that helper with SendMessage (to its id), then confirm in one short bubble.
 MSG
-fi
 exit 0
