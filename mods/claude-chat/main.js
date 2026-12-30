@@ -111,12 +111,12 @@ const PALETTE = {
   light: {
     canvas: "#FFFFFF", header: "#F7F7F9", hairline: "#E5E5EA", text: "#1C1C1E", meta: "#8E8E93", faint: "#C7C7CC",
     theirs: "#E9E9EB", blue: "#1F8AFF", teal: "#30B0C7", purple: "#AF52DE", green: "#34C759", blueRing: "#9CC8FF", field: "#FFFFFF", fieldBorder: "#D1D1D6",
-    press: "#EFEFF4", ringTrack: "#D1D1D6", code: "#F2F2F7", avatar: "#E9E9EB", red: "#E5484D", amber: "#FF9F0A", amberWash: "#FFF4E0",
+    press: "#EFEFF4", ringTrack: "#D1D1D6", code: "#F2F2F7", avatar: "#E9E9EB", red: "#E5484D", amber: "#FF9F0A", amberWash: "#FFF4E0", important: "#FFBE3D", iconHover: "#E2E2E8",
   },
   dark: {
     canvas: "#000000", header: "#161618", hairline: "#2C2C2E", text: "#F2F2F7", meta: "#8E8E93", faint: "#48484A",
     theirs: "#262628", blue: "#0A84FF", teal: "#40C8E0", purple: "#BF5AF2", green: "#30D158", blueRing: "#0A5BB8", field: "#1C1C1E", fieldBorder: "#3A3A3C",
-    press: "#1C1C1E", ringTrack: "#3A3A3C", code: "#1C1C1E", avatar: "#2C2C2E", red: "#FF6961", amber: "#FF9F0A", amberWash: "#33270F",
+    press: "#1C1C1E", ringTrack: "#3A3A3C", code: "#1C1C1E", avatar: "#2C2C2E", red: "#FF6961", amber: "#FF9F0A", amberWash: "#33270F", important: "#A86400", iconHover: "#2E2E31",
   },
 };
 
@@ -1214,7 +1214,7 @@ export default class ClaudeChat extends View {
 
   iconButton(c, id, icon, tip, isActive, action) {
     return div().id(id).flex_none().w(28).h(28).rounded(8).flex().items_center().justify_center().cursor_pointer()
-      .bg(isActive ? c.press : c.header).tooltip(tip).hover((s) => s.bg(c.press))
+      .bg(isActive ? `${c.blue}26` : c.header).tooltip(tip).hover((s) => s.bg(isActive ? `${c.blue}33` : c.iconHover))
       .on_click((_e, cx) => action(cx))
       .child(svg(icon).size(16).text_color(isActive ? c.blue : c.meta));
   }
@@ -1249,7 +1249,8 @@ export default class ClaudeChat extends View {
         .child(div().text_size(13).font_semibold().text_color(c.text).child(model.name))
         .child(where))
       .child(h_flex().id("usage-button").flex_none().gap(6).items_center().pl(8).rounded(16).cursor_pointer()
-        .hover((s) => s.bg(c.press)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
+        .when(Boolean(this.isUsageOpen), (el) => el.bg(`${c.blue}26`))
+        .hover((s) => s.bg(this.isUsageOpen ? `${c.blue}33` : c.iconHover)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
@@ -1575,8 +1576,7 @@ export default class ClaudeChat extends View {
     const bubble = IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
       : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
         .rounded_tl(isFirstBubble && !quote ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
-        .bg(isImportant ? c.amberWash : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
-        .when(isImportant, (el) => el.border_1().border_color(`${c.amber}88`))
+        .bg(isImportant ? c.important : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
         .child(TextView.markdown(`md-${item.id}`, body).selectable(true));
     const tag = (icon, color, label) => h_flex().gap(4).items_center().px(12).pb(3)
       .child(svg(icon).size(11).text_color(color))
