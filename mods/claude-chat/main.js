@@ -61,7 +61,7 @@ const RAIL_HEADER_HEIGHT = 56;
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
-const MARKER_LINE = /^> (↩|❗|📌) ?([^\n]*)\n+/;
+const MARKER_LINE = /^> (↩|❗|📌) ?([^\n]*)(?:\n+|$)/;
 const splitMarkers = (text) => {
   const marks = { quote: null, isImportant: false, pin: null };
   let body = text;
@@ -69,7 +69,8 @@ const splitMarkers = (text) => {
     if (match[1] === "↩") marks.quote = match[2].trim();
     if (match[1] === "❗") marks.isImportant = true;
     if (match[1] === "📌") marks.pin = match[2].trim() || "Pinned";
-    body = body.slice(match[0].length);
+    const sameLine = match[1] === "❗" ? match[2].trim() : "";
+    body = sameLine ? `${sameLine}\n${body.slice(match[0].length)}`.trim() : body.slice(match[0].length);
   }
   return { ...marks, body };
 };
