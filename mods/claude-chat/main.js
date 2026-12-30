@@ -560,7 +560,7 @@ export default class ClaudeChat extends View {
       links: { title: "Pull requests and links", height: 380, body: () => this.linksCard(c), note: "" },
       progress: { title: this.activeCard()?.title ?? "Progress", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)),
         body: () => this.progressSheet(c), note: this.activeCard() ? `${this.activeCard().done} of ${this.activeCard().total} done` : "" },
-      questions: { title: "Waiting on you", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)), body: () => this.questionsList(c), note: `${this.waitingQuestions().length}` },
+      questions: { title: "Waiting on you", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)), body: () => this.questionsList(c), note: `${this.waitingCount()}` },
       pins: { title: "Pinned", height: PINS_SHEET_HEIGHT, body: () => this.pinsList(c), note: `${this.pins().length}` },
     }[name];
     if (!spec) return div();
@@ -1047,6 +1047,7 @@ export default class ClaudeChat extends View {
     if (!this.dialog || this.isAnswering) return;
     const keys = keysToChoose(this.dialog, number);
     this.isAnswering = true;
+    this.closeAnsweredSheet(cx);
     cx.notify();
     cx.spawn(async (cx) => {
       const result = await hc(["keys", this.terminal, ...keys]);
@@ -1574,7 +1575,7 @@ export default class ClaudeChat extends View {
         .hover((s) => s.bg(this.isUsageOpen ? `${c.blue}33` : c.iconHover)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
       .when(Boolean(this.activeCard()), (el) => el.child(this.progressButton(c, this.activeCard())))
-      .when(this.waitingQuestions().length > 0, (el) => el.child(this.questionsButton(c)))
+      .when(this.waitingCount() > 0, (el) => el.child(this.questionsButton(c)))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
       .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "links-toggle", "mods/claude-chat/icons/git-pull-request.svg",
@@ -1698,7 +1699,7 @@ export default class ClaudeChat extends View {
       .when(hidden > 0, (el) => el.child(earlier))
       .children(rows)
       .when(isTyping, (el) => el.child(this.typing(c)))
-      .when(hasCard, (el) => el.child(ask ? this.askCard(c, ask) : this.dialogCard(c)))
+      .when(hasCard, (el) => el.child(this.liveDialogCard(c, "chat")))
       .child(div().h(1));
   }
 
@@ -2369,6 +2370,17 @@ export default class ClaudeChat extends View {
     return this.questions().filter((q) => !q.isAnswered).reverse();
   }
 
+  liveDialogCard(c, place) {
+    const ask = this.currentAsk();
+    if (ask) return this.askCard(c, ask, place);
+    return this.agent()?.status === "blocked" && this.dialog ? this.dialogCard(c, place) : null;
+  }
+
+  waitingCount() {
+    const hasLive = Boolean(this.currentAsk()) || (this.agent()?.status === "blocked" && Boolean(this.dialog));
+    return this.waitingQuestions().length + (hasLive ? 1 : 0);
+  }
+
   dismissQuestion(id, cx) {
     setShared(questionsDoneKey(this.terminal), [...(shared(questionsDoneKey(this.terminal)) ?? []), id]);
     if (this.waitingQuestions().length === 0) this.setDropOpen(null, cx);
@@ -2388,8 +2400,10 @@ export default class ClaudeChat extends View {
       .child(h_flex().gap(4).text_size(11.5)
         .child(this.link(c, `q-done-${q.item.id}`, "Mark answered", (cx) => this.dismissQuestion(q.item.id, cx), c.meta)));
     const waiting = this.waitingQuestions();
+    const live = this.liveDialogCard(c, "sheet");
     return v_flex().gap(8)
-      .when(waiting.length === 0, (el) => el.child(div().px(6).py(10).text_size(13).text_color(c.meta).child("Nothing waiting on you.")))
+      .when(waiting.length === 0 && !live, (el) => el.child(div().px(6).py(10).text_size(13).text_color(c.meta).child("Nothing waiting on you.")))
+      .when(Boolean(live), (el) => el.child(live))
       .children(waiting.map(card));
   }
 
@@ -2437,7 +2451,7 @@ export default class ClaudeChat extends View {
   }
 
   questionsButton(c) {
-    const count = this.waitingQuestions().length;
+    const count = this.waitingCount();
     return div().relative().child(this.iconButton(c, "questions-toggle", "mods/claude-chat/icons/question.svg",
       `${count} waiting on you`, this.drop === "questions", (cx) => this.toggleDrop("questions", cx)))
       .child(div().absolute().top(-2).right(-2).min_w(14).h(14).px(3).rounded(7).bg(c.blue)
@@ -2497,7 +2511,8 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
-  startAskOther(step, questionIndex, cx) {
+  startAskOther(step, questionIndex, place, cx) {
+    this.askOtherPlace = place;
     this.askOtherInput ??= InputState.new({ placeholder: "Type your answer" });
     if (!this.isAskOtherWired) {
       this.isAskOtherWired = true;
@@ -2522,9 +2537,14 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
+  closeAnsweredSheet(cx) {
+    if (this.drop === "questions" && this.waitingQuestions().length === 0) this.setDropOpen(null, cx);
+  }
+
   sendAsk(step, answers, cx) {
     if (this.isAskSending) return;
     this.isAskSending = true;
+    this.closeAnsweredSheet(cx);
     cx.notify();
     const steps = answerSteps(step.input.questions, answers);
     cx.spawn(async (cx) => {
@@ -2543,7 +2563,7 @@ export default class ClaudeChat extends View {
     });
   }
 
-  askCard(c, step) {
+  askCard(c, step, place) {
     this.askStep = step;
     const questions = step.input.questions;
     const answers = this.askAnswers(step);
@@ -2557,7 +2577,7 @@ export default class ClaudeChat extends View {
       .child(content);
     const option = (question, qi) => (o, oi) => {
       const isPicked = answers[qi].picked.includes(oi);
-      return row(`ask-${qi}-${oi}`, oi, h_flex().flex_1().gap(10).items_start()
+      return row(`${place}-ask-${qi}-${oi}`, oi, h_flex().flex_1().gap(10).items_start()
         .child(mark(question, isPicked))
         .child(v_flex().flex_1().min_w(0).gap(1)
           .child(div().text_size(13.5).font_medium().text_color(c.text).child(o.label))
@@ -2567,14 +2587,14 @@ export default class ClaudeChat extends View {
     };
     const other = (question, qi) => {
       const typed = answers[qi].other.trim();
-      if (this.askOtherIndex === qi) {
-        return row(`ask-${qi}-other`, 1, div().flex_1().h(22).text_size(13.5).child(Input.new(this.askOtherInput)));
+      if (this.askOtherIndex === qi && this.askOtherPlace === place) {
+        return row(`${place}-ask-${qi}-other`, 1, div().flex_1().h(22).text_size(13.5).child(Input.new(this.askOtherInput)));
       }
-      return row(`ask-${qi}-other`, 1, h_flex().flex_1().gap(10).items_start()
+      return row(`${place}-ask-${qi}-other`, 1, h_flex().flex_1().gap(10).items_start()
         .child(mark(question, Boolean(typed)))
         .child(div().flex_1().text_size(13.5).text_color(typed ? c.text : c.meta).child(typed || "Type something else…")))
         .cursor_pointer().hover((s) => s.bg(c.press))
-        .on_click((_e, cx) => this.startAskOther(step, qi, cx));
+        .on_click((_e, cx) => this.startAskOther(step, qi, place, cx));
     };
     const section = (question, qi) => v_flex().w_full().gap(6)
       .child(v_flex().px(4).gap(1)
@@ -2584,7 +2604,7 @@ export default class ClaudeChat extends View {
       .child(v_flex().w_full().rounded(14).overflow_hidden().bg(c.canvas)
         .children(question.options.map(option(question, qi)))
         .child(other(question, qi)));
-    const send = div().id("ask-send").w_full().py(9).rounded(12).flex().justify_center()
+    const send = div().id(`${place}-ask-send`).w_full().py(9).rounded(12).flex().justify_center()
       .text_size(14).font_semibold()
       .bg(canSend ? c.blue : c.press).text_color(canSend ? MESSAGE_TEXT : c.meta)
       .when(canSend, (el) => el.cursor_pointer().on_click((_e, cx) => this.sendAsk(step, answers, cx)))
@@ -2598,10 +2618,10 @@ export default class ClaudeChat extends View {
           .when(!isQuick || this.isAskSending, (el) => el.child(send))));
   }
 
-  dialogCard(c) {
+  dialogCard(c, place) {
     const dialog = this.dialog;
     const mono = settings().font_family ?? "Geist Mono";
-    const option = (o, index) => h_flex().id(`opt-${o.number}`).w_full().gap(10).items_start().px(14).py(9)
+    const option = (o, index) => h_flex().id(`${place}-opt-${o.number}`).w_full().gap(10).items_start().px(14).py(9)
       .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
       .cursor_pointer().opacity(this.isAnswering ? 0.5 : 1).hover((s) => s.bg(c.press))
       .on_click((_e, cx) => this.choose(o.number, cx))
