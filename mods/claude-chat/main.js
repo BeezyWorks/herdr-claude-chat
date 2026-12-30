@@ -581,8 +581,8 @@ export default class ClaudeChat extends View {
   }
 
   // Complete lines not yet parsed. A remote session's transcript is on its machine.
-  // Returns how many lines it read.
-  async readNewLines(path) {
+  // Parses into `transcript` and returns how many lines it read.
+  async readNewLines(path, transcript) {
     // A long session's transcript passes fs.readFile's 64 MB limit and hc exec's 8 MB output cap, so it comes over in
     // pieces by byte offset, only what's new; each piece ends at a whole line, and is parsed before the next is read so
     // the whole file is never held at once.
@@ -593,7 +593,7 @@ export default class ClaudeChat extends View {
       if (bytes === 0) return count;
       this.bytesRead += bytes;
       const lines = text.split("\n").slice(0, -1);
-      addLines(this.transcript, lines);
+      addLines(transcript, lines);
       count += lines.length;
     }
   }
@@ -631,9 +631,13 @@ export default class ClaudeChat extends View {
     this.isLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const before = this.transcript.items.length;
-        await this.readNewLines(path);
-        if (before === 0) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
+        // A first load builds the transcript out of sight: drawing it half-read would draw every message so far.
+        const isFirstLoad = this.transcript.items.length === 0;
+        const target = isFirstLoad ? emptyTranscript() : this.transcript;
+        await this.readNewLines(path, target);
+        if (this.path !== path) return;
+        this.transcript = target;
+        if (isFirstLoad) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
         this.settlePending();
         this.measureImages(cx);
         this.syncPaneName();
@@ -1399,7 +1403,7 @@ export default class ClaudeChat extends View {
           this.error = "Waiting for the helper to start…";
           return;
         }
-        if (await this.readNewLines(this.path) > 0) this.stickToBottom();
+        if (await this.readNewLines(this.path, this.transcript) > 0) this.stickToBottom();
         this.error = null;
       } catch (error) {
         this.error = `Couldn't read the helper's conversation: ${error.message ?? error}`;
