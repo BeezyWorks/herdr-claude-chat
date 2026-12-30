@@ -14,6 +14,7 @@ import { parseRequest, isAsk, emptyAnswer, isAnswered, pick, askOutput, allowOut
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
+import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
 import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
@@ -186,6 +187,8 @@ const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
 const QUEUE_IDLE_POLL_MS = 20000;
+const MARKS_POLL_MS = 4000;
+const REMOTE_MARKS_POLL_MS = 20000;
 const QUIET_REFRESH_MS = 30000;
 const FINDINGS_CARD_WIDTH = 520;
 const QUESTIONS_SHEET_SHARE = 0.78;
@@ -351,7 +354,10 @@ export default class ClaudeChat extends View {
     cx.timer.every(SHELF_REFRESH_MS, (cx) => this.updateShelf(cx, true));
     cx.timer.every(500, (cx) => {
       const isOnScreen = this.isOnScreen();
-      if (isOnScreen && !this.wasOnScreen) this.refresh(cx);
+      if (isOnScreen && !this.wasOnScreen) {
+        this.refresh(cx);
+        this.syncMarks();
+      }
       this.wasOnScreen = isOnScreen;
       this.saveDraft();
       this.takeSheetRequest(cx);
@@ -360,6 +366,8 @@ export default class ClaudeChat extends View {
     });
     this.pollQueue(cx);
     cx.timer.every(QUEUE_POLL_MS, (cx) => this.pollQueue(cx));
+    this.syncMarks();
+    cx.timer.every(machineOf(this.terminal) ? REMOTE_MARKS_POLL_MS : MARKS_POLL_MS, () => this.syncMarks());
     cx.timer.every(HELD_CHECK_MS, (cx) => { if (!this.isQuiet()) { this.releaseHeld(cx); this.watchDialog(cx); } if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
     this.draft.focus();
   }
@@ -1665,19 +1673,69 @@ export default class ClaudeChat extends View {
     return this.pinnedIds.has(id);
   }
 
+  localMarks() {
+    const listed = (keyOf) => shared(keyOf(this.terminal)) ?? [];
+    return { pinned: listed(pinsAddedKey), unpinned: listed(pinsHiddenKey), answered: listed(questionsDoneKey) };
+  }
+
+  showMarks(marks) {
+    const local = this.localMarks();
+    for (const [name, keyOf] of [["pinned", pinsAddedKey], ["unpinned", pinsHiddenKey], ["answered", questionsDoneKey]]) {
+      if (marks[name].join() !== local[name].join()) setShared(keyOf(this.terminal), marks[name]);
+    }
+  }
+
+  // Shared state is what this Mac shows; the log on the session's machine is what every Mac and the phone agree on.
+  async syncMarks() {
+    if (!this.terminal || this.helper || this.isSyncingMarks || this.isQuiet()) return;
+    this.isSyncingMarks = true;
+    const madeBefore = this.marksMade ?? 0;
+    try {
+      await this.saveMarks();
+      const log = await readMarks(this.terminal);
+      // Something was marked here meanwhile, so this answer is already old.
+      if (madeBefore !== (this.marksMade ?? 0)) return void await this.saveMarks();
+      const missing = missingLines(this.localMarks(), log);
+      if (missing.length > 0) await addMarks(this.terminal, missing);
+      else this.showMarks(log);
+    } catch (error) {
+      console.log(`claude-chat: marks didn't sync, trying again: ${error}`);
+    } finally {
+      this.isSyncingMarks = false;
+    }
+  }
+
+  // Lines not yet in the log. One that can't be written stays here for the next sync.
+  async saveMarks() {
+    const lines = this.unsavedMarks ?? [];
+    if (lines.length === 0) return;
+    await addMarks(this.terminal, lines);
+    this.unsavedMarks = this.unsavedMarks.slice(lines.length);
+  }
+
+  // Shows at once; the next sync, right after, writes it.
+  mark(op, id) {
+    this.marksMade = (this.marksMade ?? 0) + 1;
+    const { pinned, unpinned, answered } = this.localMarks();
+    const without = (ids) => ids.filter((other) => other !== id);
+    if (op === MarkOp.Answered) this.showMarks({ pinned, unpinned, answered: [...without(answered), id] });
+    if (op === MarkOp.Pin) this.showMarks({ pinned: [...without(pinned), id], unpinned: without(unpinned), answered });
+    if (op === MarkOp.Unpin) this.showMarks({ pinned: without(pinned), unpinned: [...without(unpinned), id], answered });
+    this.unsavedMarks = [...(this.unsavedMarks ?? []), `${op} ${id}`];
+    this.syncMarks();
+  }
+
   togglePin(id, cx) {
     if (this.isItemPinned(id)) {
       this.unpin(id, cx);
       return;
     }
-    setShared(pinsHiddenKey(this.terminal), (shared(pinsHiddenKey(this.terminal)) ?? []).filter((h) => h !== id));
-    setShared(pinsAddedKey(this.terminal), [...(shared(pinsAddedKey(this.terminal)) ?? []), id]);
+    this.mark(MarkOp.Pin, id);
     cx.notify();
   }
 
   unpin(id, cx) {
-    setShared(pinsAddedKey(this.terminal), (shared(pinsAddedKey(this.terminal)) ?? []).filter((a) => a !== id));
-    setShared(pinsHiddenKey(this.terminal), [...(shared(pinsHiddenKey(this.terminal)) ?? []), id]);
+    this.mark(MarkOp.Unpin, id);
     if (this.pins().length === 0) this.setDropOpen(null, cx);
     cx.notify();
   }
@@ -2658,7 +2716,7 @@ export default class ClaudeChat extends View {
   }
 
   dismissQuestion(id, cx) {
-    setShared(questionsDoneKey(this.terminal), [...(shared(questionsDoneKey(this.terminal)) ?? []), id]);
+    this.mark(MarkOp.Answered, id);
     if (this.waitingQuestions().length === 0) this.setDropOpen(null, cx);
     cx.notify();
   }
