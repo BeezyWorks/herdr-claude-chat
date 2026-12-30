@@ -152,6 +152,7 @@ const QUEUE_POLL_MS = 2000;
 const FINDINGS_CARD_WIDTH = 520;
 const QUESTIONS_SHEET_SHARE = 0.78;
 const PREVIEW_LINE_HEIGHT = 18;
+const PROGRESS_BAR_WIDTH = 44;
 const FOLD_SPRING = { response: 380, damping: 0.86 };
 const FOLD_MOTION = { duration: 220, easing: "ease-out" };
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
@@ -464,6 +465,8 @@ export default class ClaudeChat extends View {
     const name = this.dropShown;
     const spec = {
       links: { title: "Pull requests and links", height: 380, body: () => this.linksCard(c), note: "" },
+      progress: { title: this.activeCard()?.title ?? "Progress", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)),
+        body: () => this.progressSheet(c), note: this.activeCard() ? `${this.activeCard().done} of ${this.activeCard().total} done` : "" },
       questions: { title: "Waiting on you", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)), body: () => this.questionsList(c), note: `${this.waitingQuestions().length}` },
       pins: { title: "Pinned", height: PINS_SHEET_HEIGHT, body: () => this.pinsList(c), note: `${this.pins().length}` },
     }[name];
@@ -1398,6 +1401,7 @@ export default class ClaudeChat extends View {
         .when(Boolean(this.isUsageOpen), (el) => el.bg(`${c.blue}26`))
         .hover((s) => s.bg(this.isUsageOpen ? `${c.blue}33` : c.iconHover)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
+      .when(Boolean(this.activeCard()), (el) => el.child(this.progressButton(c, this.activeCard())))
       .when(this.waitingQuestions().length > 0, (el) => el.child(this.questionsButton(c)))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
@@ -1828,13 +1832,21 @@ export default class ClaudeChat extends View {
     const tagLine = (finding) => h_flex().gap(10).items_center().children(finding.tags.map((tag) => h_flex().gap(4).items_center()
       .child(div().size(6).rounded(3).bg(tagColor(tag)))
       .child(div().text_size(11.5).text_color(c.meta).child(tag))));
+    // Before sending, a tick is a choice; after, it shows where that item stands.
     const tick = (finding) => {
       const isPicked = picks.has(finding.number);
-      return div().id(`pick-${key}-${finding.number}`).flex_none().mt(1).size(22).rounded(11).flex().items_center().justify_center()
-        .when(isPicked, (el) => el.bg(isAnswered ? c.meta : c.blue))
-        .when(!isPicked, (el) => el.border_2().border_color(c.fieldBorder))
-        .when(!isAnswered, (el) => el.cursor_pointer().on_click((_e, cx) => this.togglePick(item, finding.number, cx)))
-        .when(isPicked, (el) => el.child(svg("mods/claude-chat/icons/check.svg").size(13).text_color(MESSAGE_TEXT)));
+      const status = statuses.get(finding.number)?.status;
+      const base = div().id(`pick-${key}-${finding.number}`).flex_none().mt(1).size(22).rounded(11).flex().items_center().justify_center();
+      if (!isAnswered) {
+        return base.cursor_pointer().on_click((_e, cx) => this.togglePick(item, finding.number, cx))
+          .when(isPicked, (el) => el.bg(c.blue).child(svg("mods/claude-chat/icons/check.svg").size(13).text_color(MESSAGE_TEXT)))
+          .when(!isPicked, (el) => el.border_2().border_color(c.fieldBorder));
+      }
+      if (status === "done") return base.bg(c.green).child(svg("mods/claude-chat/icons/check.svg").size(13).text_color(MESSAGE_TEXT));
+      if (status === "working") return base.border_2().border_color(c.blue)
+        .child(div().size(8).rounded(4).bg(c.blue).loop("opacity", { from: 0.35, to: 1, period: 1400 }));
+      if (status === "skipped") return base.bg(c.ringTrack).child(div().w(9).h(2).rounded(1).bg(c.meta));
+      return base.border_2().border_color(c.fieldBorder).when(!isPicked, (el) => el.opacity(0.4));
     };
     const section = (label, text) => v_flex().gap(2)
       .child(div().text_size(11.5).font_semibold().text_color(c.meta).child(label))
@@ -2038,6 +2050,49 @@ export default class ClaudeChat extends View {
     return v_flex().gap(8)
       .when(waiting.length === 0, (el) => el.child(div().px(6).py(10).text_size(13).text_color(c.meta).child("Nothing waiting on you.")))
       .children(waiting.map(card));
+  }
+
+  // The latest findings card that work has started on and not finished: what the header's progress pill follows.
+  activeCard() {
+    const items = this.transcript?.items ?? [];
+    if (this.activeCardCache?.count === items.length) return this.activeCardCache.card;
+    const item = [...items].reverse().find((i) => i.kind === ItemKind.Bubble && splitMarkers(i.text).card);
+    const card = item ? this.cardProgress(item) : null;
+    this.activeCardCache = { count: items.length, card };
+    return card;
+  }
+
+  cardProgress(item) {
+    const marks = splitMarkers(item.text);
+    const statuses = this.cardStatuses(item);
+    if (statuses.size === 0) return null;
+    const { findings } = parseFindings(marks.body);
+    const picked = this.findingsPicks(item, findings, this.questionState(item), marks.options[0] ?? "Go ahead with these");
+    const total = picked.size || findings.length;
+    const settled = [...statuses.values()].filter((u) => u.status !== "working");
+    const done = settled.filter((u) => u.status === "done").length;
+    const working = [...statuses.values()].filter((u) => u.status === "working").length;
+    if (settled.length >= total) return null;
+    return { item, title: marks.card, options: marks.options, body: marks.body, total, done, working };
+  }
+
+  progressButton(c, card) {
+    const share = card.total > 0 ? card.done / card.total : 0;
+    const isActive = this.drop === "progress";
+    return h_flex().id("progress-toggle").flex_none().h(28).gap(8).items_center().px(10).rounded(14).cursor_pointer()
+      .bg(isActive ? `${c.blue}26` : c.header).hover((s) => s.bg(isActive ? `${c.blue}33` : c.iconHover))
+      .tooltip(`${card.title}: ${card.done} of ${card.total} done, ${card.working} in progress`)
+      .on_click((_e, cx) => this.toggleDrop("progress", cx))
+      .when(card.working > 0, (el) => el.child(div().size(7).rounded(4).bg(c.blue).loop("opacity", { from: 0.35, to: 1, period: 1400 })))
+      .child(div().w(PROGRESS_BAR_WIDTH).h(5).rounded(3).bg(c.ringTrack).overflow_hidden()
+        .child(div().h_full().rounded(3).bg(c.green).w(Math.round(PROGRESS_BAR_WIDTH * share)).transition("width", FOLD_MOTION)))
+      .child(div().text_size(11.5).font_semibold().text_color(c.text).child(`${card.done}/${card.total}`));
+  }
+
+  progressSheet(c) {
+    const card = this.activeCard();
+    if (!card) return div().px(6).py(10).text_size(13).text_color(c.meta).child("Nothing in progress.");
+    return this.findingsCard(c, card.item, { title: card.title, body: card.body, options: card.options, question: this.questionState(card.item), isInSheet: true });
   }
 
   questionsButton(c) {
