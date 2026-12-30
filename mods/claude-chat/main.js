@@ -2478,13 +2478,13 @@ export default class ClaudeChat extends View {
     const canSend = Boolean(this.hasDraft);
     const suggestions = this.suggestions ?? [];
     const plusButton = div().id("attach").flex_none().w(30).h(30).rounded(15).mb(4)
-      .flex().items_center().justify_center().bg(c.press).text_color(c.meta).text_size(18).cursor_pointer()
-      .hover((s) => s.bg(c.hairline))
+      .flex().items_center().justify_center().bg(c.hairline).text_color(c.meta).text_size(18).cursor_pointer()
+      .hover((s) => s.bg(c.ringTrack))
       .on_click((_e, cx) => this.pick(cx))
       .child("+");
     const catchUpButton = div().id("catch-up").flex_none().w(30).h(30).rounded(15).mb(4)
-      .flex().items_center().justify_center().bg(c.press).cursor_pointer().tooltip("Catch me up: status update")
-      .hover((s) => s.bg(c.hairline))
+      .flex().items_center().justify_center().bg(c.hairline).cursor_pointer().tooltip("Catch me up: status update")
+      .hover((s) => s.bg(c.ringTrack))
       .on_click((_e, cx) => this.sendOrHold(CATCH_UP_PROMPT, cx))
       .child(svg("mods/claude-chat/icons/newspaper.svg").size(16).text_color(c.meta));
     const selected = Math.min(this.suggestionIndex ?? 0, Math.max(0, suggestions.length - 1));
