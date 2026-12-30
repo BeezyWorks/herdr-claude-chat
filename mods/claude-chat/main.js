@@ -171,6 +171,7 @@ const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
+const QUEUE_IDLE_POLL_MS = 20000;
 const FINDINGS_CARD_WIDTH = 520;
 const QUESTIONS_SHEET_SHARE = 0.78;
 const PREVIEW_LINE_HEIGHT = 18;
@@ -1141,14 +1142,22 @@ export default class ClaudeChat extends View {
       cx.notify();
       return result;
     } catch (error) {
-      this.error = `Couldn't reach the message queue: ${error.message ?? error}`;
-      cx.notify();
+      // A missed look at the queue is retried on the next poll; only a failed change to it is worth a warning.
+      if (op !== QueueOp.List) {
+        this.error = `Couldn't reach the message queue: ${error.message ?? error}`;
+        cx.notify();
+      }
       return null;
     }
   }
 
+  // Only slash commands wait in the queue now, so an empty one is checked rarely; each check is a command on the
+  // session's machine, and with many chats open (some on other Macs) frequent checks pile up.
   pollQueue(cx) {
     if (!this.terminal || this.isQueuePolling) return;
+    const now = Date.now();
+    if (this.held.length === 0 && now - (this.lastQueuePoll ?? 0) < QUEUE_IDLE_POLL_MS) return;
+    this.lastQueuePoll = now;
     this.isQueuePolling = true;
     this.queueCall(cx, QueueOp.List).finally(() => { this.isQueuePolling = false; });
   }
