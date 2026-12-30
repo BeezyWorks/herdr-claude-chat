@@ -1663,7 +1663,8 @@ export default class ClaudeChat extends View {
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
       .when(Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
-      .when(Boolean(question?.answer), (el) => el.child(this.answerBubble(c, question.answer)))
+      .when(Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
+        (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
 
