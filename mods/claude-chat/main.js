@@ -172,6 +172,7 @@ const TICKET_LIMIT = 12;
 const PASTE_PREVIEW_LINES = 4;
 const PASTE_PREVIEW_CHARS = 360;
 const PASTE_THUMB = 64;
+const DRAFT_EDIT_MAX_ROWS = 14;
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
@@ -2078,22 +2079,65 @@ export default class ClaudeChat extends View {
       .child(v_flex().mx(6).mb(6).rounded(14).overflow_hidden().bg(c.field).children(sections.map(section)));
   }
 
+  draftEditsKey() {
+    return `claude-chat.draft-edits.${this.terminal}`;
+  }
+
+  draftText(item, body) {
+    return (shared(this.draftEditsKey()) ?? {})[item.id] ?? body;
+  }
+
+  // The box is made in the click handler, since text states can't be created while drawing.
+  startDraftEdit(item, body, cx) {
+    this.draftEditors ??= new Map();
+    if (!this.draftEditors.has(item.id)) {
+      const editor = TextareaState.new({ value: this.draftText(item, body) });
+      editor.set_auto_grow(2, DRAFT_EDIT_MAX_ROWS);
+      editor.on("change", () => setShared(this.draftEditsKey(), { ...(shared(this.draftEditsKey()) ?? {}), [item.id]: editor.value() }));
+      this.draftEditors.set(item.id, editor);
+    }
+    this.editingDraftId = item.id;
+    cx.notify();
+    cx.timer.after(16, () => this.draftEditors.get(item.id)?.focus());
+  }
+
+  finishDraftEdit(cx) {
+    this.editingDraftId = null;
+    cx.notify();
+  }
+
   draftCard(c, item, to, body) {
+    const isEditing = this.editingDraftId === item.id;
+    const text = this.draftText(item, body);
+    const isEdited = text !== body;
     const isCopied = this.copiedId === `draft-${item.id}`;
     const action = (id, label, onClick, isPrimary) => div().id(id).flex_1().h(36).rounded(11).flex().items_center().justify_center()
       .text_size(13.5).font_semibold().cursor_pointer().bg(isPrimary ? c.blue : c.field).text_color(isPrimary ? MESSAGE_TEXT : c.blue)
       .hover((s) => s.opacity(0.85)).on_click((_e, cx) => onClick(cx)).child(label);
-    return this.cardShell(c, { icon: "mods/claude-chat/icons/mail.svg", tint: c.purple, title: `Draft to ${to}`, subtitle: "Nothing is sent until you say so" })
-      .child(div().mx(6).px(12).py(10).rounded(14).bg(c.field).text_size(13.5).text_color(c.text)
-        .child(TextView.markdown(`dr-${item.id}`, body).selectable(true)))
+    const sendText = isEdited
+      ? `> ↩ ${snippetOf(item.text)}\nSend this to ${to} in Slack, exactly as written here:\n\n${text}`
+      : `> ↩ ${snippetOf(item.text)}\nSend this draft to ${to} in Slack, as written.`;
+    const panel = isEditing
+      ? div().mx(6).px(8).py(6).rounded(14).bg(c.field).border_1().border_color(c.blueRing)
+        .child(Textarea.new(this.draftEditors.get(item.id)).w_full().text_size(13.5).text_color(c.text))
+      : div().id(`draft-body-${item.id}`).mx(6).px(12).py(10).rounded(14).bg(c.field).text_size(13.5).text_color(c.text)
+        .cursor_text().tooltip("Click to edit").on_click((_e, cx) => this.startDraftEdit(item, body, cx))
+        .child(TextView.markdown(`dr-${item.id}-${text.length}`, text));
+    return this.cardShell(c, { icon: "mods/claude-chat/icons/mail.svg", tint: c.purple, title: `Draft to ${to}`,
+      subtitle: isEditing ? "Editing" : isEdited ? "Edited by you · nothing is sent until you say so" : "Click the text to edit · nothing is sent until you say so" })
+      .child(panel)
       .child(h_flex().gap(8).p(8)
-        .child(action(`draft-copy-${item.id}`, isCopied ? "Copied" : "Copy", (cx) => {
-          cx.write_to_clipboard(body);
+        .when(isEditing, (el) => el.child(action(`draft-done-${item.id}`, "Done", (cx) => this.finishDraftEdit(cx), false)))
+        .when(!isEditing, (el) => el.child(action(`draft-copy-${item.id}`, isCopied ? "Copied" : "Copy", (cx) => {
+          cx.write_to_clipboard(this.draftText(item, body));
           this.copiedId = `draft-${item.id}`;
           cx.notify();
           cx.timer.after(COPIED_MS, (cx) => { if (this.copiedId === `draft-${item.id}`) { this.copiedId = null; cx.notify(); } });
-        }, false))
-        .child(action(`draft-send-${item.id}`, "Send in Slack", (cx) => this.sendOrHold(`> ↩ ${snippetOf(item.text)}\nSend this draft to ${to} in Slack, as written.`, cx), true)));
+        }, false)))
+        .child(action(`draft-send-${item.id}`, "Send in Slack", (cx) => {
+          this.editingDraftId = null;
+          this.sendOrHold(sendText, cx);
+        }, true)));
   }
 
   pluginCard(c, item, plugin) {
