@@ -27,7 +27,7 @@ const MODELS = [
 ];
 const UNKNOWN_MODEL = { key: "claude", name: "Claude", color: "#D97757", icon: "mods/claude-chat/icons/models/claude.svg" };
 const COMPUTER_COLORS_KEY = "zen.computerColors";
-// Optional: a sidebar mod that sorts tabs into folders can publish shared "tab.kinds" (maps a tab to a folder key, "zen.folders" (names them per space); the header shows the folder when they exist.
+// Optional: a sidebar mod that sorts tabs into folders can publish shared "tab.kinds" (maps a tab to a folder key) and "zen.folders" (names them per space); the header shows the folder when they exist.
 const TAB_FOLDER_KEY = "tab.kinds";
 const FOLDERS_KEY = "zen.folders";
 const META_FOLDER_COLOR = "#6b7a2a";

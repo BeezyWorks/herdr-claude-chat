@@ -17,7 +17,7 @@ The terminal is still running underneath. The chat reads its transcript and type
 You need the Herdr desktop app, Claude Code, and Homebrew.
 
 ```sh
-git clone <this repo> ~/herdr-claude-chat
+git clone https://github.com/BeezyWorks/herdr-claude-chat.git ~/herdr-claude-chat
 ~/herdr-claude-chat/install.sh
 ```
 
