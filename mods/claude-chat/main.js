@@ -1504,6 +1504,7 @@ export default class ClaudeChat extends View {
 
   mine(c, item, previous) {
     if (this.helper) return this.fromParent(c, item);
+    if (this.answerIndex().answering.has(item.id)) return div();
     const stamp = this.stamp(c, item, previous);
     const { quote, body } = splitReply(item.text);
     const isSettled = !item.isPending && !item.isHeld;
@@ -1660,7 +1661,8 @@ export default class ClaudeChat extends View {
       .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
-      .when(Boolean(question) && options.length > 0, (el) => el.child(this.optionButtons(c, item, options, question.isAnswered)))
+      .when(Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered)))
+      .when(Boolean(question?.answer), (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
 
@@ -1681,17 +1683,53 @@ export default class ClaudeChat extends View {
         : div().max_w(this.bubbleWidth()).truncate().text_size(11).text_color(c.faint).child(`· ${body.replace(/\s+/g, " ")}`));
   }
 
+  // Which of your messages answer which question: a reply quoting it, or a message that is exactly one of its choices.
+  answerIndex() {
+    const items = this.transcript.items;
+    if (this.answers?.count === items.length) return this.answers;
+    const answerOf = new Map();
+    const answering = new Set();
+    const open = [];
+    for (const item of items) {
+      if (item.kind === ItemKind.Bubble && splitMarkers(item.text).isQuestion) {
+        open.push({ item, snippet: snippetOf(item.text), options: splitMarkers(item.text).options });
+        continue;
+      }
+      if (item.kind !== ItemKind.User) continue;
+      const { quote, body } = splitReply(item.text);
+      const question = [...open].reverse().find((q) => !answerOf.has(q.item.id)
+        && (sameSnippet(quote, q.snippet) || (!quote && q.options.includes(body.trim()))));
+      if (!question) continue;
+      answerOf.set(question.item.id, item);
+      answering.add(item.id);
+    }
+    this.answers = { count: items.length, answerOf, answering };
+    return this.answers;
+  }
+
   questionState(item) {
     const snippet = snippetOf(item.text);
     const { options } = splitMarkers(item.text);
-    const items = this.transcript.items;
-    const later = items.slice(items.indexOf(item) + 1).filter((i) => i.kind === ItemKind.User);
-    const isReplied = later.some((u) => {
-      const { quote, body } = splitReply(u.text);
-      return sameSnippet(quote, snippet) || options.includes(body.trim());
-    });
+    const answer = this.answerIndex().answerOf.get(item.id) ?? null;
     const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id);
-    return { isAnswered: isReplied || isDismissed, snippet, options };
+    return { isAnswered: Boolean(answer) || isDismissed, answer, snippet, options };
+  }
+
+  answerBubble(c, answer) {
+    const { body } = splitReply(answer.text);
+    return h_flex().pl(14).pt(6).gap(6).items_start().max_w(this.bubbleWidth())
+      .child(div().pt(6).child(svg("mods/claude-chat/icons/reply.svg").size(12).text_color(c.blue)))
+      .child(v_flex().gap(2)
+        .child(div().text_size(10.5).font_medium().text_color(c.meta).child(`You answered · ${clock(answer.at)}`))
+        .child(div().px(12).py(6).rounded(16).bg(c.blue).text_color(MESSAGE_TEXT)
+          .children(body.split("\n").map((line) => div().child(line || " ")))));
+  }
+
+  customAnswer(item, cx) {
+    this.replyTo = { id: item.id, snippet: snippetOf(item.text), who: this.currentModel().name };
+    this.setDropOpen(null, cx);
+    this.draft.focus();
+    cx.notify();
   }
 
   answer(item, text, cx) {
@@ -1699,12 +1737,15 @@ export default class ClaudeChat extends View {
   }
 
   optionButtons(c, item, options, isAnswered) {
+    const pill = (id, label, action, isQuiet) => div().id(id).px(12).py(5).rounded(14)
+      .border_1().border_color(isAnswered ? c.hairline : isQuiet ? c.fieldBorder : c.blue).text_size(12.5).font_medium()
+      .text_color(isAnswered ? c.meta : isQuiet ? c.text : c.blue)
+      .when(!isAnswered, (el) => el.cursor_pointer().hover((s) => s.bg(`${c.blue}1A`)).on_click((_e, cx) => action(cx)))
+      .child(label);
     return h_flex().flex_wrap().gap(6).pl(2).pt(6).max_w(this.bubbleWidth())
-      .children(options.map((option, index) => div().id(`opt-${item.id}-${index}`).px(12).py(5).rounded(14)
-        .border_1().border_color(isAnswered ? c.hairline : c.blue).text_size(12.5).font_medium()
-        .text_color(isAnswered ? c.meta : c.blue)
-        .when(!isAnswered, (el) => el.cursor_pointer().hover((s) => s.bg(`${c.blue}1A`)).on_click((_e, cx) => this.answer(item, option, cx)))
-        .child(option)));
+      .children(options.map((option, index) => pill(`opt-${item.id}-${index}`, option, (cx) => this.answer(item, option, cx), false)))
+      .when(!isAnswered, (el) => el.child(pill(`opt-${item.id}-own`, options.length > 0 ? "Something else…" : "Answer…",
+        (cx) => this.customAnswer(item, cx), true)));
   }
 
   questions() {
@@ -1730,13 +1771,8 @@ export default class ClaudeChat extends View {
         .child(div().flex_1().text_size(10.5).font_semibold().text_color(c.blue).child("WAITING ON YOU"))
         .child(div().text_size(10.5).text_color(c.meta).child(clock(q.item.at))))
       .child(TextView.markdown(`q-md-${q.item.id}`, q.body).selectable(true))
-      .when(q.options.length > 0, (el) => el.child(this.optionButtons(c, q.item, q.options, false)))
+      .child(this.optionButtons(c, q.item, q.options, false))
       .child(h_flex().gap(4).text_size(11.5)
-        .child(this.link(c, `q-reply-${q.item.id}`, "Reply", (cx) => {
-          this.replyTo = { id: q.item.id, snippet: q.snippet, who: this.currentModel().name };
-          this.setDropOpen(null, cx);
-          this.draft.focus();
-        }))
         .child(this.link(c, `q-done-${q.item.id}`, "Mark answered", (cx) => this.dismissQuestion(q.item.id, cx), c.meta)));
     const waiting = this.waitingQuestions();
     return v_flex().gap(8)
