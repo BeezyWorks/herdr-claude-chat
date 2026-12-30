@@ -93,7 +93,7 @@ const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
 const MARKER_LINE = /^> (↩|❗|📌|📋|☑|🧭|✉️?|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
 const OPTION_LINE = /^> → ([^\n]+)\n?/gm;
-const splitMarkers = (text) => {
+const parseMarkers = (text) => {
   const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null, updates: [], status: null, draftTo: null };
   const lead = [];
   let body = text;
@@ -127,6 +127,16 @@ const splitMarkers = (text) => {
   const lines = unquoted.split("\n");
   const rest = lines.length > 0 && lines.every((l) => /^>( |$)/.test(l)) ? lines.map((l) => l.replace(/^> ?/, "")).join("\n") : unquoted;
   return { ...marks, options: [...marks.options, ...trailing], body: [...lead, rest].filter(Boolean).join("\n") };
+};
+// Drawing asks for the same messages' markers many times over, so each text is parsed once.
+const markerCache = new Map();
+const splitMarkers = (text) => {
+  const cached = markerCache.get(text);
+  if (cached) return cached;
+  if (markerCache.size > MARKER_CACHE_LIMIT) markerCache.clear();
+  const parsed = parseMarkers(text);
+  markerCache.set(text, parsed);
+  return parsed;
 };
 const splitReply = splitMarkers;
 // "> ☑ 2 done", "> ☑ 3 working", "> ☑ 5 skipped: <why>": progress on the latest findings card.
@@ -172,6 +182,7 @@ const TICKET_LIMIT = 12;
 const PASTE_PREVIEW_LINES = 4;
 const PASTE_PREVIEW_CHARS = 360;
 const PASTE_THUMB = 64;
+const MARKER_CACHE_LIMIT = 20000;
 const DRAFT_EDIT_MAX_ROWS = 14;
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
@@ -1531,7 +1542,6 @@ export default class ClaudeChat extends View {
         .when(Boolean(this.isUsageOpen), (el) => el.bg(`${c.blue}26`))
         .hover((s) => s.bg(this.isUsageOpen ? `${c.blue}33` : c.iconHover)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
-      .child(this.iconButton(c, "catch-up", "mods/claude-chat/icons/compass.svg", "Catch me up", false, (cx) => this.sendOrHold(CATCH_UP_PROMPT, cx)))
       .when(Boolean(this.activeCard()), (el) => el.child(this.progressButton(c, this.activeCard())))
       .when(this.waitingQuestions().length > 0, (el) => el.child(this.questionsButton(c)))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
@@ -1901,7 +1911,11 @@ export default class ClaudeChat extends View {
   // Updates after a card, up to the next card, belong to it; the latest update for a row wins.
   cardStatuses(item) {
     const items = this.transcript.items;
+    if (this.statusCache?.count !== items.length) this.statusCache = { count: items.length, byId: new Map() };
+    const cached = this.statusCache.byId.get(item.id);
+    if (cached) return cached;
     const statuses = new Map();
+    this.statusCache.byId.set(item.id, statuses);
     for (const next of items.slice(items.indexOf(item) + 1)) {
       if (next.kind !== ItemKind.Bubble) continue;
       const marks = splitMarkers(next.text);
@@ -2249,7 +2263,12 @@ export default class ClaudeChat extends View {
     const title = splitMarkers(item.text).card;
     if (!title) return false;
     const items = this.transcript.items;
-    return items.slice(items.indexOf(item) + 1).some((i) => i.kind === ItemKind.Bubble && splitMarkers(i.text).card === title);
+    if (this.latestCards?.count !== items.length) {
+      const latest = new Map();
+      items.forEach((i) => { if (i.kind === ItemKind.Bubble && splitMarkers(i.text).card) latest.set(splitMarkers(i.text).card, i.id); });
+      this.latestCards = { count: items.length, latest };
+    }
+    return this.latestCards.latest.get(title) !== item.id;
   }
 
   questionState(item) {
@@ -2295,6 +2314,15 @@ export default class ClaudeChat extends View {
   }
 
   questions() {
+    const items = this.transcript?.items ?? [];
+    const done = (shared(questionsDoneKey(this.terminal)) ?? []).join(",");
+    if (this.questionCache?.count === items.length && this.questionCache.done === done) return this.questionCache.list;
+    const list = this.collectQuestions();
+    this.questionCache = { count: items.length, done, list };
+    return list;
+  }
+
+  collectQuestions() {
     return (this.transcript?.items ?? [])
       .filter((i) => (i.kind === ItemKind.Bubble && splitMarkers(i.text).isQuestion) || (i.kind === ItemKind.User && parsePluginMessage(i.text)))
       .map((item) => {
@@ -2454,6 +2482,11 @@ export default class ClaudeChat extends View {
       .hover((s) => s.bg(c.hairline))
       .on_click((_e, cx) => this.pick(cx))
       .child("+");
+    const catchUpButton = div().id("catch-up").flex_none().w(30).h(30).rounded(15).mb(4)
+      .flex().items_center().justify_center().bg(c.press).cursor_pointer().tooltip("Catch me up: status update")
+      .hover((s) => s.bg(c.hairline))
+      .on_click((_e, cx) => this.sendOrHold(CATCH_UP_PROMPT, cx))
+      .child(svg("mods/claude-chat/icons/newspaper.svg").size(16).text_color(c.meta));
     const selected = Math.min(this.suggestionIndex ?? 0, Math.max(0, suggestions.length - 1));
     const previousStart = this.suggestionStart ?? 0;
     const start = selected < previousStart ? selected
@@ -2530,6 +2563,6 @@ export default class ClaudeChat extends View {
         .child(div().id("reply-cancel").w(20).h(20).rounded(10).flex().items_center().justify_center().bg(c.press)
           .text_size(10).text_color(c.meta).cursor_pointer().on_click((_e, cx) => { this.replyTo = null; cx.notify(); }).child("✕"))))
       .when(Boolean(voiceStrip), (el) => el.child(voiceStrip))
-      .child(h_flex().items_end().gap(8).child(plusButton).child(field).child(isWorking && !canSend ? stopButton : sendButton));
+      .child(h_flex().items_end().gap(8).child(catchUpButton).child(plusButton).child(field).child(isWorking && !canSend ? stopButton : sendButton));
   }
 }
