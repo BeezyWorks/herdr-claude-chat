@@ -112,7 +112,10 @@ const splitMarkers = (text) => {
   }
   // Answer options may also come after the question, one "> → option" line each.
   const trailing = [...body.matchAll(OPTION_LINE)].map((m) => m[1].trim());
-  const rest = body.replace(OPTION_LINE, "").trim();
+  const unquoted = body.replace(OPTION_LINE, "").trim();
+  // Some sessions write a marker alone on its line and keep quoting the text under it ("> ⏳\n> text").
+  const lines = unquoted.split("\n");
+  const rest = lines.length > 0 && lines.every((l) => /^>( |$)/.test(l)) ? lines.map((l) => l.replace(/^> ?/, "")).join("\n") : unquoted;
   return { ...marks, options: [...marks.options, ...trailing], body: [...lead, rest].filter(Boolean).join("\n") };
 };
 const splitReply = splitMarkers;
@@ -148,6 +151,9 @@ const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
 const FINDINGS_CARD_WIDTH = 520;
 const QUESTIONS_SHEET_SHARE = 0.78;
+const PREVIEW_LINE_HEIGHT = 18;
+const FOLD_SPRING = { response: 380, damping: 0.86 };
+const FOLD_MOTION = { duration: 220, easing: "ease-out" };
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
@@ -1788,6 +1794,19 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
+  // Height can only animate between numbers, so the content is always laid out, measured, and clipped to 0 when shut.
+  folding(id, isOpen, content) {
+    this.foldHeights ??= new Map();
+    const height = this.foldHeights.get(id) ?? 0;
+    return div().w_full().overflow_hidden().h(isOpen ? height : 0).opacity(isOpen ? 1 : 0)
+      .spring("height", FOLD_SPRING).transition("opacity", FOLD_MOTION)
+      .child(content.flex_none().on_size_change((size, cx) => {
+        if (Math.abs(size.height - (this.foldHeights.get(id) ?? 0)) < 0.5) return;
+        this.foldHeights.set(id, size.height);
+        cx.notify();
+      }));
+  }
+
   // Laid out like an iOS inset-grouped list: round Reminders-style ticks, two-line cells, a full-width action.
   findingsCard(c, item, { title, body, options, question, isInSheet }) {
     const { intro, findings } = parseFindings(body);
@@ -1837,13 +1856,16 @@ export default class ClaudeChat extends View {
               .when(statuses.has(finding.number), (el) => el.child(statusBadge(statuses.get(finding.number))))
               .when(hasDetail, (el) => el.child(svg(`mods/claude-chat/icons/chevron-${isOpen ? "down" : "right"}.svg`).flex_none().size(13).text_color(c.faint))))
             .when(Boolean(statuses.get(finding.number)?.note), (el) => el.child(div().text_size(12.5).text_color(c.meta).child(statuses.get(finding.number).note)))
-            .when(!isInSheet && !isOpen && Boolean(preview), (el) => el.child(div().min_w(0).truncate().text_size(12.5).text_color(c.meta).child(preview)))
+            .when(!isInSheet && Boolean(preview), (el) => el.child(div().min_w(0).overflow_hidden()
+              .h(isOpen ? 0 : PREVIEW_LINE_HEIGHT).opacity(isOpen ? 0 : 1)
+              .transition("height", FOLD_MOTION).transition("opacity", FOLD_MOTION)
+              .child(div().truncate().text_size(12.5).text_color(c.meta).child(preview))))
             .when(!isInSheet && finding.tags.length > 0, (el) => el.child(tagLine(finding)))
-            .when(isOpen, (el) => el.child(v_flex().gap(10).pt(6)
+            .when(hasDetail, (el) => el.child(this.folding(`${key}#${finding.number}`, isOpen, v_flex().gap(10).pt(6)
               .when(Boolean(finding.wrong), (el) => el.child(section("What's wrong", finding.wrong)))
               .when(Boolean(finding.fix), (el) => el.child(section("What I'd do", finding.fix)))
               .when(finding.extra.length > 0, (el) => el.child(div().text_size(13.5).text_color(c.text)
-                .child(TextView.markdown(`fx-${key}-${finding.number}`, finding.extra.join("\n")))))))));
+                .child(TextView.markdown(`fx-${key}-${finding.number}`, finding.extra.join("\n"))))))))));
     };
     const verb = /\s+these$/i.test(action) ? action.replace(/\s+these$/i, "") : null;
     const actionLabel = verb ? `${verb} ${count} ${count === 1 ? "Item" : "Items"}` : `${action} (${count})`;
