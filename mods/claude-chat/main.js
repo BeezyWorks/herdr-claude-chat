@@ -4,7 +4,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
-import { appHome, closeOverlay, openOverlay, props, theme, terminals, agents, panes, settings, shared, setShared, run, hc, exec, home, watchFolder, writeTextFile, readTextFile, checking, pickFiles } from "herdr";
+import { appHome, closeOverlay, openOverlay, props, theme, terminals, agents, panes, spaces, settings, shared, setShared, run, hc, exec, home, watchFolder, writeTextFile, readTextFile, checking, pickFiles } from "herdr";
 import * as fs from "fs/promises";
 import { loadCommands, matchCommands } from "./commands.js";
 import { readUsage, levelColor } from "./usage.js";
@@ -172,6 +172,7 @@ const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
 const QUEUE_IDLE_POLL_MS = 20000;
+const QUIET_REFRESH_MS = 30000;
 const FINDINGS_CARD_WIDTH = 520;
 const QUESTIONS_SHEET_SHARE = 0.78;
 const PREVIEW_LINE_HEIGHT = 18;
@@ -304,11 +305,19 @@ export default class ClaudeChat extends View {
       cx.notify();
     });
     this.refresh(cx);
-    cx.timer.every(REFRESH_FALLBACK_MS, (cx) => { this.refresh(cx); this.refreshUsage(cx); });
+    cx.timer.every(REFRESH_FALLBACK_MS, (cx) => {
+      if (this.isQuiet() && Date.now() - (this.lastQuietRefresh ?? 0) < QUIET_REFRESH_MS) return;
+      this.lastQuietRefresh = Date.now();
+      this.refresh(cx);
+      this.refreshUsage(cx);
+    });
     this.refreshUsage(cx);
     this.shelf = { prs: [], slack: [], key: null, fetchedAt: 0 };
     cx.timer.every(SHELF_REFRESH_MS, (cx) => this.updateShelf(cx, true));
     cx.timer.every(500, (cx) => {
+      const isOnScreen = this.isOnScreen();
+      if (isOnScreen && !this.wasOnScreen) this.refresh(cx);
+      this.wasOnScreen = isOnScreen;
       this.saveDraft();
       this.takeSheetRequest(cx);
       this.focusDraftWhenPaneFocused();
@@ -316,8 +325,19 @@ export default class ClaudeChat extends View {
     });
     this.pollQueue(cx);
     cx.timer.every(QUEUE_POLL_MS, (cx) => this.pollQueue(cx));
-    cx.timer.every(HELD_CHECK_MS, (cx) => { this.releaseHeld(cx); this.watchDialog(cx); if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
+    cx.timer.every(HELD_CHECK_MS, (cx) => { if (!this.isQuiet()) { this.releaseHeld(cx); this.watchDialog(cx); } if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
     this.draft.focus();
+  }
+
+  isOnScreen() {
+    const tab = panes().find((p) => p.terminal === this.terminal)?.tab;
+    return spaces().some((s) => s.active && s.tabs.some((t) => t.id === tab && t.active));
+  }
+
+  // Every look at a session on another Mac is a command over one shared connection, and with many chats open they
+  // pile up until each one times out. A chat that isn't on screen looks rarely, and catches up when it's shown.
+  isQuiet() {
+    return Boolean(machineOf(this.terminal)) && !this.isOnScreen();
   }
 
   async close() {
@@ -1154,7 +1174,7 @@ export default class ClaudeChat extends View {
   // Only slash commands wait in the queue now, so an empty one is checked rarely; each check is a command on the
   // session's machine, and with many chats open (some on other Macs) frequent checks pile up.
   pollQueue(cx) {
-    if (!this.terminal || this.isQueuePolling) return;
+    if (!this.terminal || this.isQueuePolling || this.isQuiet()) return;
     const now = Date.now();
     if (this.held.length === 0 && now - (this.lastQueuePoll ?? 0) < QUEUE_IDLE_POLL_MS) return;
     this.lastQueuePoll = now;
