@@ -1851,15 +1851,17 @@ export default class ClaudeChat extends View {
     const earlier = h_flex().id("earlier").justify_center().py(8).text_size(12).text_color(c.blue).cursor_pointer()
       .on_click((_e, cx) => { this.firstShown = Math.max(0, (this.firstShown ?? 0) - SHOWN_STEP); this.isPinned = false; cx.notify(); })
       .child(`Show earlier messages (${hidden})`);
-    const isTyping = status === "working";
+    const isBackgroundOnly = status === "working" && this.transcript.isTurnOver;
+    const isTyping = status === "working" && !isBackgroundOnly;
     const hasCard = Boolean(this.currentRequest()) || this.hasScreenDialog();
-    this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (isTyping ? 1 : 0) + (hasCard ? 1 : 0) + 1;
+    this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (isTyping || isBackgroundOnly ? 1 : 0) + (hasCard ? 1 : 0) + 1;
     return v_flex().id("conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
       .px(14).pt(8).pb(10)
       .on_scroll_wheel((_e, cx) => this.notePosition(cx))
       .when(hidden > 0, (el) => el.child(earlier))
       .children(rows)
       .when(isTyping, (el) => el.child(this.typing(c)))
+      .when(isBackgroundOnly, (el) => el.child(div().mt(6).text_size(12).text_color(c.meta).child("Claude's done · a background command is still running")))
       .when(hasCard, (el) => el.child(this.liveDialogCard(c, "chat")))
       .when(Boolean(this.error), (el) => el.child(v_flex().mt(10).gap(4).px(12).py(8).rounded(12).bg(c.amberWash)
         .text_color(c.text).text_size(12.5).child(this.error)
@@ -1872,7 +1874,7 @@ export default class ClaudeChat extends View {
   withRunFooter(c, element, items, index, status) {
     const item = items[index];
     const isRunEnd = this.isOurs(item) && !this.isOurs(items[index + 1]);
-    const isLive = index === items.length - 1 && status === "working";
+    const isLive = index === items.length - 1 && status === "working" && !this.transcript.isTurnOver;
     if (!isRunEnd || isLive) return element;
     let start = index;
     while (start > 0 && this.isOurs(items[start - 1])) start -= 1;

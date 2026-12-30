@@ -21,7 +21,7 @@ const DELIVERED_ELSEWHERE = /^This agent's report was delivered/;
 // A helper's own transcript is all sidechain lines, so its viewer keeps them.
 export const emptyTranscript = ({ isSidechainKept = false } = {}) => ({
   items: [], stepsById: new Map(), helpers: new Map(), scripts: new Map(), lineCount: 0, title: null,
-  outputTokens: new Map(), usageByMessage: new Map(), isSidechainKept,
+  outputTokens: new Map(), usageByMessage: new Map(), isSidechainKept, isTurnOver: false,
 });
 
 export function addLines(transcript, lines) {
@@ -40,6 +40,8 @@ function addEntry(transcript, entry) {
   if (entry.type === "custom-title" && entry.customTitle) transcript.customTitle = entry.customTitle;
   if (entry.type === "ai-title" && entry.aiTitle) transcript.title = entry.aiTitle;
   if ((entry.isSidechain && !transcript.isSidechainKept) || entry.isMeta || entry.isCompactSummary) return;
+  if (entry.type === "system" && entry.subtype === "turn_duration") transcript.isTurnOver = true;
+  if (entry.type === "user" || entry.type === "assistant" || entry.type === "queue-operation") transcript.isTurnOver = false;
   if (entry.type === "queue-operation" && typeof entry.content === "string" && addAgentMessage(transcript, entry.content, entry)) return;
   if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
     if (addAgentMessage(transcript, String(entry.attachment.prompt ?? ""), entry)) return;
