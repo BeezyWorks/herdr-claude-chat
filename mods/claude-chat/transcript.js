@@ -3,7 +3,7 @@
 const MAX_OUTPUT_CHARS = 8000;
 // Claude Code's auto-mode check asking for the same call again: the call is retried, so nothing went wrong.
 const HARNESS_RETRY = /^This is not a judgement against/;
-const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+const REMINDER = /<system-reminder[^>]*>[\s\S]*?<\/system-reminder[^>]*>/g;
 // Claude Code records a long or multi-line message sent from the chat as pasted content; show what was typed.
 const PASTED = /<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g;
 
@@ -62,7 +62,9 @@ function addUser(transcript, entry) {
   const shown = userText(text);
   if (shown === null) return;
   if (shown.isNote) {
-    transcript.items.push({ kind: ItemKind.Note, id: entry.uuid, text: shown.text });
+    const helper = shown.agentId ? [...transcript.helpers.values()].find((h) => h.agentId === shown.agentId) : null;
+    const note = helper ? `${helper.description} reported back` : shown.text;
+    transcript.items.push({ kind: ItemKind.Note, id: entry.uuid, text: note });
     return;
   }
   const body = [shown.text, hasImage ? "_[image]_" : ""].filter(Boolean).join("\n\n");
@@ -76,7 +78,9 @@ function userText(raw) {
   if (!text) return null;
   const command = tag(text, "command-name");
   if (command) return { text: [command, tag(text, "command-args")].filter(Boolean).join(" ") };
-  if (text.startsWith("<task-notification>")) {
+  const fromAgent = text.match(/^<agent-message from="([^"]+)">/)?.[1];
+  if (fromAgent) return { isNote: true, agentId: fromAgent, text: "A helper reported back" };
+  if (text.includes("<task-notification>")) {
     return { isNote: true, text: tag(text, "summary") ?? "A background task finished" };
   }
   const output = tag(text, "local-command-stdout");
