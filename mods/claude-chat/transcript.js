@@ -1,0 +1,200 @@
+// Turns a Claude Code transcript (JSONL) into chat items, a line at a time.
+
+const MAX_OUTPUT_CHARS = 8000;
+const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+const PASTED = /<pasted_content[^>]*>[\s\S]*?<\/pasted_content[^>]*>/g;
+
+export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: "note" };
+
+export const emptyTranscript = () => ({ items: [], stepsById: new Map(), lineCount: 0, title: null, outputTokens: new Map(), usageByMessage: new Map() });
+
+export function addLines(transcript, lines) {
+  for (const line of lines) {
+    transcript.lineCount += 1;
+    if (!line.startsWith('{"') || line.includes('"type":"api-request')) continue;
+    try {
+      addEntry(transcript, JSON.parse(line));
+    } catch (error) {
+      console.log(`claude-chat: skipped a transcript line: ${error}`);
+    }
+  }
+}
+
+function addEntry(transcript, entry) {
+  if (entry.type === "ai-title" && entry.aiTitle) transcript.title = entry.aiTitle;
+  if (entry.isSidechain || entry.isMeta || entry.isCompactSummary) return;
+  if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
+    const shown = userText(String(entry.attachment.prompt ?? ""));
+    if (shown && !shown.isNote) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: shown.text, at: entry.timestamp });
+    return;
+  }
+  if (entry.type === "user") addUser(transcript, entry);
+  if (entry.type === "assistant") addAssistant(transcript, entry);
+}
+
+const blocksOf = (content) => (typeof content === "string" ? [{ type: "text", text: content }] : content ?? []);
+
+function addUser(transcript, entry) {
+  const blocks = blocksOf(entry.message?.content);
+  for (const block of blocks) {
+    if (block.type === "tool_result") attachResult(transcript, block);
+  }
+  const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  const hasImage = blocks.some((b) => b.type === "image");
+  const shown = userText(text);
+  if (shown === null) return;
+  if (shown.isNote) {
+    transcript.items.push({ kind: ItemKind.Note, id: entry.uuid, text: shown.text });
+    return;
+  }
+  const body = [shown.text, hasImage ? "_[image]_" : ""].filter(Boolean).join("\n\n");
+  if (body) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: body, at: entry.timestamp });
+}
+
+const tag = (text, name) => text.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]?.trim();
+
+function userText(raw) {
+  const text = raw.replace(REMINDER, "").replace(PASTED, "_[pasted text]_").trim();
+  if (!text) return null;
+  const command = tag(text, "command-name");
+  if (command) return { text: [command, tag(text, "command-args")].filter(Boolean).join(" ") };
+  if (text.startsWith("<task-notification>")) {
+    return { isNote: true, text: tag(text, "summary") ?? "A background task finished" };
+  }
+  const output = tag(text, "local-command-stdout");
+  if (output) return { isNote: true, text: output.replace(/\u001b\[[0-9;]*m/g, "") };
+  if (text.startsWith("<local-command") || text.startsWith("Caveat:")) return null;
+  if (text.startsWith("[Request interrupted")) return { isNote: true, text: "You interrupted Claude" };
+  return { text };
+}
+
+function addAssistant(transcript, entry) {
+  const usage = entry.message?.usage;
+  if (entry.message?.id && usage) {
+    transcript.outputTokens.set(entry.message.id, usage.output_tokens ?? 0);
+    transcript.usageByMessage.set(entry.message.id, usage);
+  }
+  for (const block of entry.message?.content ?? []) {
+    if (block.type === "text") addBubbles(transcript, entry, block.text);
+    if (block.type === "tool_use") addStep(transcript, entry, block);
+  }
+}
+
+function addBubbles(transcript, entry, text) {
+  splitBubbles(text).forEach((chunk, index) =>
+    transcript.items.push({ kind: ItemKind.Bubble, id: `${entry.uuid}-${index}`, text: chunk, at: entry.timestamp, model: entry.message?.model, messageId: entry.message?.id }));
+}
+
+const isListLine = (line) => /^\s*([-*+]|\d+[.)])\s/.test(line);
+const isAttachable = (chunk) => isListLine(chunk) || chunk.startsWith("```") || chunk.startsWith("|");
+
+export function splitBubbles(text) {
+  const paragraphs = [];
+  let current = [];
+  let isInFence = false;
+  for (const line of text.split("\n")) {
+    if (/^\s*(```|~~~)/.test(line)) isInFence = !isInFence;
+    if (!isInFence && line.trim() === "") {
+      if (current.length) paragraphs.push(current.join("\n"));
+      current = [];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length) paragraphs.push(current.join("\n"));
+
+  return paragraphs.reduce((bubbles, paragraph) => {
+    const previous = bubbles.at(-1);
+    const shouldJoin = previous !== undefined
+      && (/^#{1,6}\s/.test(previous) && !previous.includes("\n")
+        || isAttachable(paragraph) && (previous.trimEnd().endsWith(":") || isAttachable(previous)));
+    if (shouldJoin) bubbles[bubbles.length - 1] = `${previous}\n\n${paragraph}`;
+    else bubbles.push(paragraph);
+    return bubbles;
+  }, []);
+}
+
+function addStep(transcript, entry, block) {
+  const step = { id: block.id, name: block.name, input: block.input ?? {}, output: null, isError: false };
+  transcript.stepsById.set(block.id, step);
+  const last = transcript.items.at(-1);
+  if (last?.kind === ItemKind.Steps) {
+    last.steps.push(step);
+    last.messageIds = [...new Set([...(last.messageIds ?? [last.messageId]), entry.message?.id])];
+  }
+  else transcript.items.push({ kind: ItemKind.Steps, id: `steps-${block.id}`, steps: [step], at: entry.timestamp, model: entry.message?.model, messageId: entry.message?.id });
+}
+
+function attachResult(transcript, block) {
+  const step = transcript.stepsById.get(block.tool_use_id);
+  if (!step) return;
+  const text = blocksOf(block.content).map((b) => (b.type === "text" ? b.text : `[${b.type}]`)).join("\n");
+  step.output = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n… (${text.length - MAX_OUTPUT_CHARS} more characters)` : text;
+  step.isError = Boolean(block.is_error);
+}
+
+const baseName = (path) => String(path ?? "").split("/").pop();
+const firstLine = (text) => String(text ?? "").split("\n")[0];
+
+export function stepSummary({ name, input }) {
+  switch (name) {
+    case "Bash": return input.description || firstLine(input.command);
+    case "Read": return `Read ${baseName(input.file_path)}`;
+    case "Edit": case "MultiEdit": return `Edited ${baseName(input.file_path)}`;
+    case "Write": return `Wrote ${baseName(input.file_path)}`;
+    case "Grep": return `Searched for "${input.pattern}"`;
+    case "Glob": return `Looked for ${input.pattern}`;
+    case "Agent": case "Task": return `Asked a helper: ${input.description ?? "a task"}`;
+    case "Skill": return `Used the ${input.skill} skill`;
+    case "ToolSearch": return "Looked up a tool";
+    case "WebSearch": return `Searched the web for "${input.query}"`;
+    case "WebFetch": return `Read ${input.url}`;
+    case "AskUserQuestion": return "Asked you a question";
+    case "TodoWrite": return "Updated the to-do list";
+    default: return name.replace(/^mcp__(.+?)__/, "$1: ").replace(/_/g, " ");
+  }
+}
+
+const StepGroup = {
+  Bash: ["ran a command", "ran {n} commands"],
+  Read: ["read a file", "read {n} files"],
+  Edit: ["edited a file", "made {n} edits"],
+  MultiEdit: ["edited a file", "made {n} edits"],
+  Write: ["wrote a file", "wrote {n} files"],
+  Grep: ["searched", "searched {n} times"],
+  Glob: ["searched", "searched {n} times"],
+};
+
+export function stepsTitle(steps) {
+  if (steps.length === 1) return stepSummary(steps[0]);
+  const counts = new Map();
+  for (const step of steps) {
+    const key = StepGroup[step.name] ? StepGroup[step.name][1] : "did {n} other things";
+    counts.set(key, { forms: StepGroup[step.name] ?? ["did one other thing", "did {n} other things"], n: (counts.get(key)?.n ?? 0) + 1 });
+  }
+  const parts = [...counts.values()].map(({ forms, n }) => (n === 1 ? forms[0] : forms[1].replace("{n}", n)));
+  const sentence = parts.join(", ");
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+}
+
+export function stepDetail({ name, input }) {
+  if (name === "Bash") return `$ ${input.command}`;
+  if (name === "Edit") return `${input.file_path}\n\n- ${String(input.old_string).split("\n").join("\n- ")}\n+ ${String(input.new_string).split("\n").join("\n+ ")}`;
+  if (name === "Read" || name === "Write") return String(input.file_path);
+  return JSON.stringify(input, null, 2);
+}
+
+export function runOutputTokens(transcript, items) {
+  const ids = new Set(items.flatMap((i) => i.messageIds ?? [i.messageId]).filter(Boolean));
+  return [...ids].reduce((sum, id) => sum + (transcript.outputTokens.get(id) ?? 0), 0);
+}
+
+export function chatTokens(transcript) {
+  const totals = { fresh: 0, cached: 0, output: 0 };
+  for (const usage of transcript.usageByMessage.values()) {
+    totals.fresh += (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+    totals.cached += usage.cache_read_input_tokens ?? 0;
+    totals.output += usage.output_tokens ?? 0;
+  }
+  return { ...totals, total: totals.fresh + totals.cached + totals.output };
+}

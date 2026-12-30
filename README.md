@@ -1,0 +1,42 @@
+# Claude chat for Herdr
+
+Talk to Claude Code in a Messages-style chat inside the [Herdr](https://herdr.app) desktop app, instead of reading the terminal.
+The terminal is still running underneath. The chat reads its transcript and types into it for you.
+
+- Claude's replies come in as chat bubbles. Tool calls show as snippets you can expand.
+- Pictures show inline, and clicking one opens a viewer you can page through.
+- Questions and permission prompts show as cards you can answer.
+- `/` suggests slash commands and skills. `/usage` opens a usage sheet, and `/btw` opens a small side window.
+- If you send a message while Claude is working, it waits in the chat. You can send it now, edit it or delete it. ■ stops Claude.
+- The mic records your voice and turns it into text on your own Mac (whisper.cpp). The audio never leaves your machine.
+- The header shows the model, the session's token count and cost, and rings for your 5-hour and weekly limits.
+  The buttons on the right open a shell in the project folder and the real terminal ("under the hood").
+
+## Install
+
+You need the Herdr desktop app, Claude Code, and Homebrew.
+
+```sh
+git clone <this repo> ~/herdr-claude-chat
+~/herdr-claude-chat/install.sh
+```
+
+After that, any new Claude session you start in Herdr opens as a chat. Run `install.sh` again after a `git pull`.
+
+The first time you use the mic, macOS asks to let Herdr use the microphone. The speech model (about 150 MB) also downloads then.
+
+## What install.sh changes
+
+- It links `mods/*` into `~/.config/herdr-app/mods` and copies `themes/*` into `~/.config/herdr-app/themes`.
+- It adds three hooks to `~/.claude/settings.json`, which it backs up first:
+  - `label-transcript.sh` tells the panel where the transcript is, and while the chat is open it asks Claude to write in chat style.
+  - `open-chat.sh` opens new sessions in the chat.
+  - `usage-capture.sh` is the status line. It saves the usage numbers for the rings. If you already have a status line, it's left alone.
+
+To remove everything, delete those hook entries and the `claude-chat*` links in `~/.config/herdr-app/mods`.
+
+## Other machines
+
+The chat panel runs on the Mac you're sitting at, even when the Claude session is on a remote machine. So voice always uses your local mic.
+The hooks have to be on the machine where Claude runs, so run `install.sh` there too.
+Opening new sessions straight into the chat only works for local sessions.

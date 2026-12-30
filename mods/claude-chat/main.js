@@ -1,0 +1,1124 @@
+// A chat view of a Claude Code session running in a Herdr terminal.
+// Props: { terminal: "t2x" }. Reads the transcript the label-transcript hook names on that terminal,
+// and sends what you type to it with `hc send`.
+
+import { View, div, image, svg } from "gpui-kit";
+import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
+import { appHome, closeOverlay, openOverlay, props, theme, terminals, agents, panes, settings, shared, setShared, run, hc, exec, home, watchFolder, writeTextFile, readTextFile, checking, pickFiles } from "herdr";
+import * as fs from "fs/promises";
+import { loadCommands, matchCommands } from "./commands.js";
+import { readUsage, levelColor } from "./usage.js";
+import { usageRings } from "./rings.js";
+import { readDialog, keysToChoose } from "./prompt.js";
+import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
+import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
+
+// macOS's San Francisco, as Messages uses.
+const SYSTEM_FONT = ".SystemUIFont";
+
+const TRANSCRIPT_LABEL = "claude.transcript";
+const MODEL_LABEL = "claude.model";
+// Crab colors per model.
+const MODELS = [
+  { key: "opus", name: "Opus", color: "#4A8FE7", icon: "mods/claude-chat/icons/models/claude-opus.svg" },
+  { key: "sonnet", name: "Sonnet", color: "#D97757", icon: "mods/claude-chat/icons/models/claude.svg" },
+  { key: "haiku", name: "Haiku", color: "#3FA66B", icon: "mods/claude-chat/icons/models/claude-haiku.svg" },
+  { key: "fable", name: "Fable", color: "#9B6BD6", icon: "mods/claude-chat/icons/models/claude.svg" },
+];
+const UNKNOWN_MODEL = { key: "claude", name: "Claude", color: "#D97757", icon: "mods/claude-chat/icons/models/claude.svg" };
+const COMPUTER_COLORS_KEY = "zen.computerColors";
+// Optional: a sidebar mod that sorts tabs into folders can publish shared "tab.kinds" (maps a tab to a folder key, "zen.folders" (names them per space); the header shows the folder when they exist.
+const TAB_FOLDER_KEY = "tab.kinds";
+const FOLDERS_KEY = "zen.folders";
+const META_FOLDER_COLOR = "#6b7a2a";
+const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : "");
+const tidyComputerName = (name) => name.trim().replace(/^.*[’']s\s+/, "");
+const modelOf = (id) => MODELS.find((m) => String(id ?? "").includes(m.key)) ?? UNKNOWN_MODEL;
+const BUBBLE_SHARE = 0.78;
+const REFRESH_FALLBACK_MS = 4000;
+const SHOWN_STEP = 60;
+const MESSAGE_TEXT = "#FFFFFF";
+const STAMP_GAP_MS = 10 * 60 * 1000;
+const SUGGESTION_LIMIT = 7;
+const HEADER_HEIGHT = 48;
+const SHEET_SHARE = 0.62;
+const SHEET_MS = 240;
+const SHEET_BAR_HEIGHT = 34;
+const SHEETS_KEY = "claude-chat.sheets";
+const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
+const DELIVERY_WAIT_MS = 20000;
+const HELD_CHECK_MS = 800;
+// Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
+// (/usage, /config…) is open and anything pasted lands in that screen instead.
+const PROMPT_BOX = /─{8,}\s*\n\s*❯[^\n]*\n\s*─{8,}/;
+const USAGE_COMMAND = /^\/usage\s*$/;
+const BTW_COMMAND = /^\/btw(?:\s+([\s\S]*))?$/;
+const SCREEN_COMMANDS = /^\/(config|settings|resume|mcp|status|agents|permissions|hooks|plugin|doctor|login|ide|theme|model)\s*$/;
+const formatTokens = (n) => {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K`;
+  return String(n);
+};
+const quotePath = (path) => (/[\s'"]/.test(path) ? `"${path.replace(/"/g, '\\"')}"` : path);
+// Apple Messages' system grays and blue, one set per appearance.
+const PALETTE = {
+  light: {
+    canvas: "#FFFFFF", header: "#F7F7F9", hairline: "#E5E5EA", text: "#1C1C1E", meta: "#8E8E93", faint: "#C7C7CC",
+    theirs: "#E9E9EB", blue: "#1F8AFF", teal: "#30B0C7", blueRing: "#9CC8FF", field: "#FFFFFF", fieldBorder: "#D1D1D6",
+    press: "#EFEFF4", ringTrack: "#D1D1D6", code: "#F2F2F7", avatar: "#E9E9EB", red: "#E5484D", amber: "#FF9F0A", amberWash: "#FFF4E0",
+  },
+  dark: {
+    canvas: "#000000", header: "#161618", hairline: "#2C2C2E", text: "#F2F2F7", meta: "#8E8E93", faint: "#48484A",
+    theirs: "#262628", blue: "#0A84FF", teal: "#40C8E0", blueRing: "#0A5BB8", field: "#1C1C1E", fieldBorder: "#3A3A3C",
+    press: "#1C1C1E", ringTrack: "#3A3A3C", code: "#1C1C1E", avatar: "#2C2C2E", red: "#FF6961", amber: "#FF9F0A", amberWash: "#33270F",
+  },
+};
+
+const fence = (text) => `~~~~text\n${text}\n~~~~`;
+const clock = (at) => {
+  if (!at) return "";
+  const time = new Date(at);
+  const hour = time.getHours() % 12 || 12;
+  return `${hour}:${String(time.getMinutes()).padStart(2, "0")} ${time.getHours() < 12 ? "AM" : "PM"}`;
+};
+
+// A gray sheet with the white terminal set into it, so it stands apart from the white chat.
+// Square on top so it hangs from the header; the bar mod rounds the bottom.
+function sheetLayout({ terminal, title, isOwned, key, at, width, height, surface }) {
+  return {
+    type: "column",
+    children: [
+      { type: "column", background: surface, padding: [8, 10], children: [{ type: "block", radius: 10, border: { width: 1, color: "border" }, content: { terminal } }] },
+      { type: "block", size: { px: SHEET_BAR_HEIGHT }, content: { mod: "claude-chat-bar", props: { title, terminal, isOwned, key, at, width, height, surface } } },
+    ],
+  };
+}
+
+export default class ClaudeChat extends View {
+  init(_props, cx) {
+    this.terminal = props()?.terminal ?? null;
+    this.pending = [];
+    this.held = [];
+    this.size = { width: 600, height: 800 };
+    this.transcript = emptyTranscript();
+    this.path = null;
+    this.expanded = new Set();
+    this.firstShown = 0;
+    this.isPinned = true;
+    this.childCount = 0;
+    this.error = null;
+    this.scroll = ScrollHandle.new();
+    this.draft = TextareaState.new({ placeholder: "Message" });
+    this.draft.set_auto_grow(1, 8);
+    this.savedDraft = shared(this.draftKey()) ?? "";
+    if (this.savedDraft) {
+      this.draft.set_value(this.savedDraft);
+      this.hasDraft = this.savedDraft.trim().length > 0;
+    }
+    this.isShiftDown = false;
+    this.isDraftFocused = true;
+    this.draft.on("focus", (_e, cx) => { this.isDraftFocused = true; cx.notify(); });
+    this.draft.on("blur", (_e, cx) => { this.isDraftFocused = false; this.isShiftDown = false; cx.notify(); });
+    this.commands = [];
+    this.imageSizes = new Map();
+    this.draft.on("change", (_e, cx) => {
+      const value = this.draft.value();
+      const hasText = value.trim().length > 0;
+      const suggestions = matchCommands(this.commands, value).slice(0, SUGGESTION_LIMIT);
+      const isChanged = hasText !== this.hasDraft || suggestions.length > 0 || (this.suggestions?.length ?? 0) > 0;
+      this.hasDraft = hasText;
+      this.suggestions = suggestions;
+      if (isChanged) cx.notify();
+    });
+    this.draft.on("submit", (_e, cx) => (this.isShiftDown ? this.draft.replace("\n") : this.submit(cx)));
+    this.keys = cx.focus_handle();
+    if (checking()) return;
+    if (!this.terminal) {
+      this.error = "This chat isn't attached to a Claude terminal. Open it with props { terminal }.";
+      return;
+    }
+    this.setChatFlag("on");
+    this.loadComputerName(cx);
+    cx.spawn(async (cx) => {
+      const cwd = terminals().find((x) => x.address === this.terminal)?.cwd;
+      this.commands = machineOf(this.terminal) ? await loadCommands(home(), null) : await loadCommands(home(), cwd);
+      cx.notify();
+    });
+    this.refresh(cx);
+    cx.timer.every(REFRESH_FALLBACK_MS, (cx) => { this.refresh(cx); this.refreshUsage(cx); });
+    this.refreshUsage(cx);
+    cx.timer.every(500, (cx) => {
+      this.saveDraft();
+      if (this.voice?.state === "recording") cx.notify();
+    });
+    cx.timer.every(HELD_CHECK_MS, (cx) => { this.releaseHeld(cx); this.watchDialog(cx); if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
+    this.draft.focus();
+  }
+
+  async close() {
+    if (this.voice?.recording) await stopRecording(this.voice.recording);
+    await this.setChatFlag("off");
+    if (this.isShellAlive()) await hc(["kill", this.shell]);
+  }
+
+  loadComputerName(cx) {
+    const machine = machineOf(this.terminal);
+    this.computerName = machine || "This computer";
+    cx.spawn(async (cx) => {
+      try {
+        const result = await exec("scutil", ["--get", "ComputerName"], { on: machine || null, timeout: 5000 });
+        if (result.code === 0 && result.stdout.trim()) this.computerName = tidyComputerName(result.stdout);
+      } catch (error) {
+        console.log(`claude-chat: no computer name for ${machine || "this computer"}: ${error}`);
+      }
+      cx.notify();
+    });
+  }
+
+  ownPane() {
+    const terminalTab = panes().find((p) => p.terminal === this.terminal)?.tab;
+    return panes().find((p) => p.mod === "claude-chat" && p.tab === terminalTab) ?? null;
+  }
+
+  folder() {
+    const agent = this.agent();
+    const key = agent ? shared(TAB_FOLDER_KEY)?.[agent.tab] : null;
+    if (!key) return null;
+    const found = (shared(FOLDERS_KEY)?.[agent.space] ?? []).find((f) => f.key === key);
+    return found ?? (key === "meta" ? { label: "Meta", color: META_FOLDER_COLOR } : null);
+  }
+
+  topic() {
+    return this.transcript.title ?? this.agent()?.title ?? null;
+  }
+
+  syncPaneName() {
+    const pane = this.ownPane();
+    const topic = this.topic();
+    if (!pane || !topic || pane.name === topic) return;
+    run("pane.rename", { pane: pane.pane, name: topic });
+  }
+
+  flagPath() {
+    return `${home()}/.config/herdr-app/data/claude-chat/${this.terminal}.chat`;
+  }
+
+  async setChatFlag(value) {
+    if (!this.terminal) return;
+    try {
+      const current = await readTextFile(this.flagPath());
+      if (current !== value) await writeTextFile(this.flagPath(), value, current);
+    } catch (error) {
+      console.log(`claude-chat: could not mark the chat ${value}: ${error}`);
+    }
+  }
+
+  transcriptPath() {
+    return terminals().find((t) => t.address === this.terminal)?.labels?.[TRANSCRIPT_LABEL] ?? null;
+  }
+
+  watch(cx, path) {
+    this.watcher?.cancel();
+    const folder = path.slice(0, path.lastIndexOf("/"));
+    this.watcher = watchFolder(folder);
+    const watcher = this.watcher;
+    cx.spawn(async (cx) => {
+      const changed = await watcher;
+      if (watcher !== this.watcher) return;
+      if (changed.some((p) => p === path || p === folder)) this.refresh(cx);
+      this.watch(cx, path);
+    });
+  }
+
+  refresh(cx) {
+    if (this.isLoading) {
+      this.isStale = true;
+      return;
+    }
+    const path = this.transcriptPath();
+    if (!path) {
+      this.error = "Waiting for this Claude session to name its transcript. Send it a message in the terminal once.";
+      cx.notify();
+      return;
+    }
+    if (path !== this.path) {
+      this.path = path;
+      this.transcript = emptyTranscript();
+      this.watch(cx, path);
+    }
+    this.isLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await fs.readFile(path, "utf8");
+        const lines = text.split("\n");
+        const complete = text.endsWith("\n") ? lines.slice(0, -1) : lines.slice(0, -1);
+        const before = this.transcript.items.length;
+        addLines(this.transcript, complete.slice(this.transcript.lineCount));
+        if (before === 0) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
+        this.settlePending();
+        this.measureImages(cx);
+        this.syncPaneName();
+        this.error = null;
+        this.stickToBottom();
+      } catch (error) {
+        this.error = `Couldn't read the transcript: ${error}`;
+      } finally {
+        this.isLoading = false;
+        cx.notify();
+      }
+      if (this.isStale) {
+        this.isStale = false;
+        this.refresh(cx);
+      }
+    });
+  }
+
+  settlePending() {
+    const sent = new Set(this.transcript.items.filter((i) => i.kind === ItemKind.User).map((i) => i.text.trim()));
+    this.pending = this.pending.filter((p) => !sent.has(p.text));
+  }
+
+  // The conversation's last child is an empty marker, so revealing it shows the true bottom: the typing dots,
+  // a question card and the reply's footer included.
+  scrollToEnd() {
+    this.isPinned = true;
+    this.stickToBottom();
+  }
+
+  stickToBottom() {
+    if (this.isPinned && this.childCount > 0) this.scroll.scroll_to_item(this.childCount - 1);
+  }
+
+  // Pinned while the reader is at the bottom; scrolling up to read unpins it until they scroll back down.
+  notePosition(cx) {
+    cx.timer.after(60, () => { this.isPinned = this.isAtBottom(); });
+  }
+
+  visibleItems() {
+    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed }));
+    const held = this.held.map((h) => ({ kind: ItemKind.User, id: h.id, text: h.text, at: h.at, isHeld: true }));
+    return [...this.transcript.items, ...pending, ...held].slice(this.firstShown ?? 0);
+  }
+
+  isAtBottom() {
+    const offset = this.scroll.offset();
+    const viewport = this.scroll.viewport_size();
+    const content = this.scroll.content_size();
+    return content.height === 0 || offset.y + viewport.height >= content.height - 40;
+  }
+
+  complete(command, cx) {
+    this.draft.set_value(`/${command.name} `);
+    this.suggestions = [];
+    this.draft.focus();
+    cx.notify();
+  }
+
+  draftKey() {
+    return `claude-chat.draft.${this.terminal}`;
+  }
+
+  // Herdr reloads a mod's code in place, which would otherwise drop a half-typed message.
+  saveDraft() {
+    const value = this.draft.value();
+    if (value === this.savedDraft) return;
+    this.savedDraft = value;
+    setShared(this.draftKey(), value);
+  }
+
+  toggleVoice(cx) {
+    if (this.voice?.state === "recording") return this.finishVoice(cx);
+    if (this.voice?.state === "transcribing") return;
+    this.voice = { state: "starting" };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const recording = await startRecording();
+        this.voice = { state: "recording", recording, startedAt: Date.now() };
+      } catch (error) {
+        this.voice = { state: "failed", message: String(error.message ?? error) };
+      }
+      cx.notify();
+    });
+  }
+
+  finishVoice(cx) {
+    const { recording } = this.voice;
+    this.voice = { state: "transcribing", recording };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await stopRecording(recording);
+        const text = await transcribe(recording);
+        if (text) {
+          this.insertDictation(text);
+          this.voice = null;
+        } else {
+          const detail = await recordingError(recording);
+          this.voice = { state: "failed", message: detail ? `Recording failed: ${detail}` : "Didn't catch anything. Try again." };
+        }
+      } catch (error) {
+        this.voice = { state: "failed", message: String(error.message ?? error) };
+      }
+      cx.notify();
+    });
+  }
+
+  cancelVoice(cx) {
+    const recording = this.voice?.recording;
+    this.voice = null;
+    if (recording) cx.spawn(async () => { await stopRecording(recording); });
+    cx.notify();
+  }
+
+  insertDictation(text) {
+    const current = this.draft.value();
+    const joiner = current && !/\s$/.test(current) ? " " : "";
+    this.draft.set_value(`${current}${joiner}${text}`);
+    this.hasDraft = true;
+    this.draft.focus();
+  }
+
+  voiceStrip(c) {
+    const voice = this.voice;
+    if (!voice || voice.state === "starting") return null;
+    if (voice.state === "failed") {
+      return h_flex().id("voice-failed").gap(8).px(12).py(6).rounded(14).bg(c.amberWash).text_size(12.5).text_color(c.text)
+        .child(div().flex_1().child(voice.message))
+        .child(this.link(c, "voice-dismiss", "OK", (cx) => { this.voice = null; cx.notify(); }));
+    }
+    const isRecording = voice.state === "recording";
+    const seconds = isRecording ? Math.floor((Date.now() - voice.startedAt) / 1000) : 0;
+    const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+    return h_flex().id("voice").gap(8).px(12).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
+      .items_center().text_size(12.5).text_color(c.meta)
+      .child(div().w(8).h(8).rounded(4).bg(isRecording ? c.red : c.blue)
+        .loop("opacity", { from: 0.3, to: 1, period: isRecording ? 900 : 600 }))
+      .child(div().flex_1().child(isRecording ? `Listening  ${clock}` : "Transcribing…"))
+      .when(isRecording, (el) => el
+        .child(this.link(c, "voice-cancel", "Cancel", (cx) => this.cancelVoice(cx)))
+        .child(this.link(c, "voice-done", "Done", (cx) => this.finishVoice(cx))));
+  }
+
+  attach(paths, cx) {
+    if (!paths?.length) return;
+    const current = this.draft.value();
+    const joiner = current && !/\s$/.test(current) ? " " : "";
+    this.draft.set_value(`${current}${joiner}${paths.map(quotePath).join(" ")} `);
+    this.hasDraft = true;
+    this.draft.focus();
+    cx.notify();
+  }
+
+  refreshUsage(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        this.usage = await readUsage(home(), this.terminal);
+      } catch (error) {
+        console.log(`claude-chat: couldn't read usage: ${error}`);
+      }
+      cx.notify();
+    });
+  }
+
+  rings(c, size) {
+    if (!this.usage?.week || !this.usage?.fiveHour) return div().w(size).h(size);
+    return usageRings({
+      size,
+      week: this.usage.week.percent,
+      fiveHour: this.usage.fiveHour.percent,
+      weekColor: levelColor(this.usage.week.percent, c, c.blue),
+      fiveHourColor: levelColor(this.usage.fiveHour.percent, c, c.teal),
+      track: c.ringTrack,
+    });
+  }
+
+
+  retry(id, cx) {
+    const message = this.pending.find((p) => p.id === id);
+    if (!message) return;
+    this.pending = this.pending.filter((p) => p !== message);
+    this.sendText(message.text, cx);
+  }
+
+  async isPromptBoxShowing() {
+    const screen = await hc(["read", this.terminal, "--lines", "12"]);
+    return PROMPT_BOX.test(screen.stdout ?? "");
+  }
+
+  async clearOpenScreen() {
+    if (await this.isPromptBoxShowing()) return true;
+    if (this.agent()?.status === "blocked") return false;
+    await hc(["keys", this.terminal, "esc"]);
+    await exec("sleep", ["0.4"]);
+    return this.isPromptBoxShowing();
+  }
+
+  // Same shape claude-chat-bar reopens when its handle resizes the sheet (sheetLayout is kept in step there).
+  showTerminal({ terminal, title, isOwned }) {
+    const zoom = Number(settings().zoom) || 1;
+    const bounds = this.headerBounds;
+    const width = bounds ? bounds.width / zoom : this.size.width;
+    const height = Math.round(this.size.height * SHEET_SHARE);
+    const at = bounds ? { x: bounds.x / zoom, y: (bounds.y + bounds.height) / zoom } : undefined;
+    const key = `sheet-${terminal}`;
+    const sheet = { terminal, title, isOwned, key, at, width, height };
+    openOverlay({ kind: "window", key, at, width, height, frame: "none", layout: sheetLayout({ ...sheet, surface: this.palette().code }) });
+  }
+
+  openSheetId(terminal) {
+    return (shared(SHEETS_KEY) ?? {})[`sheet-${terminal}`] ?? null;
+  }
+
+  // Rolls a sheet up if it's down; it never ends the terminal, so the next open shows the same session.
+  toggleSheet(terminal, open) {
+    const id = this.openSheetId(terminal);
+    if (id) closeOverlay(id);
+    else open();
+  }
+
+  isShellAlive() {
+    return Boolean(this.shell) && terminals().some((x) => x.address === this.shell && x.state === "live");
+  }
+
+  toggleShell(cx) {
+    if (this.isShellAlive()) {
+      this.toggleSheet(this.shell, () => this.showTerminal({ terminal: this.shell, title: this.shellTitle, isOwned: true }));
+      return;
+    }
+    this.openShell(cx);
+  }
+
+  openShell(cx) {
+    const folder = terminals().find((x) => x.address === this.terminal)?.cwd;
+    const machine = machineOf(this.terminal);
+    cx.spawn(async (cx) => {
+      const args = ["run", "--json", "--bg", "--no-parent", ...(machine ? ["--on", machine] : []), ...(folder ? ["--cwd", folder] : [])];
+      const result = await hc(args);
+      const address = result.code === 0 ? JSON.parse(result.stdout).address : null;
+      if (!address) {
+        this.error = `Couldn't start a shell: ${(result.stderr || result.stdout).trim()}`;
+        cx.notify();
+        return;
+      }
+      this.shell = address;
+      this.shellTitle = `Shell · ${folder?.replace(home(), "~") ?? ""}`;
+      this.showTerminal({ terminal: address, title: this.shellTitle, isOwned: true });
+    });
+  }
+
+  openClaudeTerminal() {
+    if (this.openSheetId(this.terminal)) return;
+    this.showTerminal({ terminal: this.terminal, title: `Under the hood · ${this.currentModel().name}'s terminal`, isOwned: false });
+  }
+
+  toggleClaudeTerminal() {
+    this.toggleSheet(this.terminal, () => this.openClaudeTerminal());
+  }
+
+  pick(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        this.attach(await pickFiles({ prompt: "Attach files", multiple: true }), cx);
+      } catch (error) {
+        this.error = `Couldn't open the file picker: ${error}`;
+        cx.notify();
+      }
+    });
+  }
+
+  submit(cx) {
+    const text = this.draft.value().trim();
+    if (!text || !this.terminal) return;
+    if (this.dialog) {
+      this.draft.set_value("");
+      this.hasDraft = false;
+      cx.spawn(async (cx) => {
+        const result = await hc(["send", "--force", this.terminal, text]);
+        if (result.code !== 0) this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
+        cx.notify();
+      });
+      return;
+    }
+    if (this.agent()?.status !== "working" || USAGE_COMMAND.test(text) || BTW_COMMAND.test(text)) {
+      this.send(cx);
+      return;
+    }
+    this.draft.set_value("");
+    this.hasDraft = false;
+    this.suggestions = [];
+    this.held.push({ id: `held-${Date.now()}`, text, at: new Date().toISOString() });
+    this.scrollToEnd();
+    cx.notify();
+  }
+
+  watchDialog(cx) {
+    if (this.agent()?.status !== "blocked") {
+      if (this.dialog) { this.dialog = null; cx.notify(); }
+      return;
+    }
+    cx.spawn(async (cx) => {
+      const screen = await hc(["read", this.terminal, "--lines", "45"]);
+      const dialog = readDialog(screen.stdout ?? "");
+      if (dialog?.key !== this.dialog?.key) {
+        this.dialog = dialog;
+        this.isAnswering = false;
+        this.scrollToEnd();
+      }
+      cx.notify();
+    });
+  }
+
+  choose(number, cx) {
+    if (!this.dialog || this.isAnswering) return;
+    const keys = keysToChoose(this.dialog, number);
+    this.isAnswering = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const result = await hc(["keys", this.terminal, ...keys]);
+      if (result.code !== 0) this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
+      cx.notify();
+    });
+  }
+
+  releaseHeld(cx) {
+    if (this.held.length === 0 || this.agent()?.status === "working") return;
+    const [next, ...rest] = this.held;
+    this.held = rest;
+    this.sendText(next.text, cx);
+  }
+
+  sendHeldNow(id, cx) {
+    const message = this.held.find((h) => h.id === id);
+    if (!message) return;
+    this.held = this.held.filter((h) => h !== message);
+    this.sendText(message.text, cx);
+  }
+
+  editHeld(id, cx) {
+    const message = this.held.find((h) => h.id === id);
+    if (!message) return;
+    this.held = this.held.filter((h) => h !== message);
+    const current = this.draft.value().trim();
+    this.draft.set_value(current ? `${message.text}\n${current}` : message.text);
+    this.hasDraft = true;
+    this.draft.focus();
+    cx.notify();
+  }
+
+  deleteHeld(id, cx) {
+    this.held = this.held.filter((h) => h.id !== id);
+    cx.notify();
+  }
+
+  interrupt(cx) {
+    cx.spawn(async (cx) => {
+      const result = await hc(["interrupt", this.terminal]);
+      if (result.code !== 0) this.error = `Couldn't interrupt: ${(result.stderr || result.stdout).trim()}`;
+      cx.notify();
+    });
+  }
+
+  send(cx) {
+    const text = this.draft.value().trim();
+    if (!text || !this.terminal) return;
+    this.draft.set_value("");
+    this.hasDraft = false;
+    this.suggestions = [];
+    this.sendText(text, cx);
+  }
+
+  openSideQuestion(question) {
+    openOverlay({
+      mod: "claude-chat-btw",
+      kind: "window",
+      key: `btw-${this.terminal}`,
+      width: 460,
+      height: 520,
+      frame: "none",
+      props: { terminal: this.terminal, modelName: this.currentModel().name, question: question ?? "" },
+    });
+  }
+
+  sendText(text, cx) {
+    if (!text || !this.terminal) return;
+    const btw = text.match(BTW_COMMAND);
+    if (btw) {
+      this.openSideQuestion(btw[1]);
+      return;
+    }
+    if (USAGE_COMMAND.test(text)) {
+      this.setUsageOpen(true, cx);
+      return;
+    }
+    const message = { id: `pending-${Date.now()}`, text, at: new Date().toISOString() };
+    this.pending.push(message);
+    this.scrollToEnd();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      if (!(await this.clearOpenScreen())) {
+        this.error = `${this.currentModel().name} is waiting on something in the terminal, so your message wasn't sent. It's back in the box.`;
+        this.pending = this.pending.filter((p) => p !== message);
+        this.draft.set_value(text);
+        cx.notify();
+        return;
+      }
+      const result = await hc(["send", this.terminal, text]);
+      if (result.code === 0 && SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
+      if (result.code === 0) {
+        cx.timer.after(DELIVERY_WAIT_MS, (cx) => {
+          if (!this.pending.includes(message)) return;
+          message.isFailed = true;
+          cx.notify();
+        });
+      }
+      if (result.code !== 0) {
+        this.error = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
+        this.pending = this.pending.filter((p) => p !== message);
+        this.draft.set_value(text);
+        cx.notify();
+      }
+    });
+  }
+
+  toggle(id, cx) {
+    if (this.expanded.has(id)) this.expanded.delete(id);
+    else this.expanded.add(id);
+    cx.notify();
+  }
+
+  agent() {
+    return agents().find((a) => a.address === this.terminal) ?? null;
+  }
+
+  palette() {
+    return settings().dark ? PALETTE.dark : PALETTE.light;
+  }
+
+  currentModel() {
+    const labelled = terminals().find((x) => x.address === this.terminal)?.labels?.[MODEL_LABEL];
+    const lastSpoken = this.transcript.items.findLast((i) => i.model)?.model;
+    return modelOf(labelled ?? lastSpoken);
+  }
+
+  render() {
+    const c = this.palette();
+    const status = this.agent()?.status ?? "unknown";
+    return v_flex().id("root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
+      .on_drop((event, cx) => this.attach(event.paths, cx))
+      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .relative()
+      .child(this.header(c, status))
+      .child(this.conversation(c, status))
+      .child(this.footer(c, status))
+      .when(Boolean(this.isUsageShown), (el) => el.child(this.usageSheet(c)));
+  }
+
+  iconButton(c, id, icon, tip, isActive, action) {
+    return div().id(id).flex_none().w(28).h(28).rounded(8).flex().items_center().justify_center().cursor_pointer()
+      .bg(isActive ? c.press : c.header).tooltip(tip).hover((s) => s.bg(c.press))
+      .on_click((_e, cx) => action(cx))
+      .child(svg(icon).size(16).text_color(isActive ? c.blue : c.meta));
+  }
+
+  header(c, status) {
+    const t = theme();
+    const dot = { working: t.working, blocked: t.blocked, done: t.done, idle: t.idle }[status] ?? t.unknown;
+    const model = this.currentModel();
+    const space = this.agent()?.space_name;
+    const folder = this.folder();
+    const computerColor = shared(COMPUTER_COLORS_KEY)?.[machineOf(this.terminal)] ?? c.meta;
+    const avatar = div().relative().flex_none().w(28).h(28).rounded(14).bg(c.avatar).flex().items_center().justify_center()
+      .child(image(model.icon).size(17))
+      .child(div().absolute().right(-1).bottom(-1).w(9).h(9).rounded(5).border_2().border_color(c.header).bg(dot));
+    const where = h_flex().gap(4).items_center().text_size(11).text_color(c.meta).min_w(0)
+      .when(Boolean(space), (el) => el.child(div().child(space)))
+      .when(Boolean(folder), (el) => el.child(div().text_color(c.faint).child("/"))
+        .child(div().text_color(folder?.color ?? c.meta).child(folder?.label ?? "")))
+      .child(div().text_color(c.faint).child("·"))
+      .child(div().w(6).h(6).rounded(3).bg(computerColor))
+      .child(div().truncate().child(this.computerName ?? ""));
+    const tokens = chatTokens(this.transcript);
+    const cost = this.usage?.cost;
+    const tally = v_flex().flex_none().items_end()
+      .child(div().text_size(12).font_semibold().text_color(c.text).child(`${formatTokens(tokens.total)} tokens`))
+      .when(cost !== null && cost !== undefined, (el) => el.child(div().text_size(10.5).text_color(c.meta).child(`$${cost.toFixed(2)}`)));
+    const ring = div().id("usage-ring").flex_none().p(2).child(this.rings(c, 26));
+    return h_flex().id("header").flex_none().h(HEADER_HEIGHT).px(12).gap(10).items_center().bg(c.header).border_b(1).border_color(c.hairline)
+      .on_mouse_down("left", (e) => { if (e.bounds) this.headerBounds = e.bounds; })
+      .child(avatar)
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().text_size(13).font_semibold().text_color(c.text).child(model.name))
+        .child(where))
+      .child(h_flex().id("usage-button").flex_none().gap(6).items_center().pl(8).rounded(16).cursor_pointer()
+        .hover((s) => s.bg(c.press)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
+        .child(tally).child(ring))
+      .child(this.iconButton(c, "new-shell", "mods/claude-chat/icons/square-terminal.svg", "Shell in this folder",
+        Boolean(this.shell && this.openSheetId(this.shell)), (cx) => this.toggleShell(cx)))
+      .child(this.iconButton(c, "under-the-hood", "mods/claude-chat/icons/eye.svg", "Under the hood: the real terminal",
+        Boolean(this.openSheetId(this.terminal)), () => this.toggleClaudeTerminal()));
+  }
+
+
+  setUsageOpen(isOpen, cx) {
+    this.isUsageOpen = isOpen;
+    if (isOpen) {
+      this.isUsageShown = true;
+      this.refreshUsage(cx);
+      cx.timer.after(16, (cx) => { this.isUsageDropped = true; cx.notify(); });
+    } else {
+      this.isUsageDropped = false;
+      cx.timer.after(SHEET_MS, (cx) => { if (!this.isUsageOpen) { this.isUsageShown = false; cx.notify(); } });
+    }
+    cx.notify();
+  }
+
+  usageSheet(c) {
+    const isDropped = Boolean(this.isUsageDropped);
+    const backdrop = div().id("usage-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
+      .bg("#00000033").opacity(isDropped ? 1 : 0).transition("opacity", SHEET_MS)
+      .on_click((_e, cx) => this.setUsageOpen(false, cx));
+    const sheet = div().absolute().left(0).right(0).top(HEADER_HEIGHT).overflow_hidden()
+      .h(isDropped ? 340 : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
+      .child(this.usageCard(c));
+    return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
+  }
+
+  tokenBreakdown(c) {
+    const tokens = chatTokens(this.transcript);
+    const part = (label, n) => h_flex().gap(4).child(div().text_color(c.meta).child(label)).child(div().font_medium().text_color(c.text).child(formatTokens(n)));
+    return h_flex().gap(14).text_size(11.5)
+      .child(part("Read from cache", tokens.cached)).child(part("New input", tokens.fresh)).child(part("Written", tokens.output));
+  }
+
+  usageCard(c) {
+    const usage = this.usage;
+    const resets = (ms) => {
+      if (!ms) return "";
+      const date = new Date(ms);
+      const isToday = date.toDateString() === new Date().toDateString();
+      const day = isToday ? "today" : date.toLocaleDateString("en-US", { weekday: "long" });
+      return `Resets ${day} at ${clock(date.toISOString())}`;
+    };
+    const tokens = (n) => (n >= 1000 ? `${Math.round(n / 1000)}K` : String(n));
+    const row = (label, window, normal) => {
+      const color = levelColor(window.percent, c, normal);
+      return h_flex().gap(10).items_center()
+        .child(div().flex_none().w(10).h(10).rounded(5).bg(color))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().text_size(13).font_medium().text_color(c.text).child(label))
+          .child(div().text_size(11.5).text_color(c.meta).child(resets(window.resetsAt))))
+        .child(h_flex().items_baseline().gap(1)
+          .child(div().text_size(22).font_semibold().text_color(c.text).child(String(window.percent)))
+          .child(div().text_size(12).font_medium().text_color(c.meta).child("%")));
+    };
+    const footnote = (label, value) => v_flex().flex_1().px(12).py(9).rounded(12).bg(c.canvas)
+      .child(div().text_size(11).text_color(c.meta).child(label))
+      .child(div().text_size(14).font_semibold().text_color(c.text).child(value));
+    const content = !usage?.fiveHour
+      ? div().py(6).text_size(12.5).text_color(c.meta).child("Your usage shows up after the next reply.")
+      : v_flex().gap(14)
+        .child(h_flex().gap(16).items_center()
+          .child(this.rings(c, 84))
+          .child(v_flex().flex_1().gap(12)
+            .child(row("Current session", usage.fiveHour, c.teal))
+            .child(row("This week", usage.week, c.blue))))
+        .child(h_flex().gap(8)
+          .child(footnote("Tokens this chat", formatTokens(chatTokens(this.transcript).total)))
+          .when(usage.cost !== null, (el) => el.child(footnote("Cost", `$${usage.cost.toFixed(2)}`)))
+          .when(Boolean(usage.contextSize), (el) => el.child(footnote("Context", `${tokens(usage.contextTokens)} / ${tokens(usage.contextSize)}`))));
+    return v_flex().w_full().px(18).pt(14).pb(10).gap(12).rounded_bl(22).rounded_br(22).bg(c.canvas)
+      .border_b(1).border_color(c.hairline)
+      .child(h_flex().items_center()
+        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child("Usage"))
+        .child(div().id("usage-close").w(22).h(22).rounded(11).flex().items_center().justify_center()
+          .bg(c.hairline).text_size(11).text_color(c.meta).cursor_pointer().hover((s) => s.opacity(0.8))
+          .on_click((_e, cx) => this.setUsageOpen(false, cx)).child("✕")))
+      .child(content)
+      .when(Boolean(usage?.fiveHour), (el) => el.child(this.tokenBreakdown(c)))
+      .child(h_flex().justify_center().pt(4).child(div().w(36).h(5).rounded(3).bg(c.faint)));
+  }
+
+
+  conversation(c, status) {
+    const items = this.visibleItems();
+    const hidden = this.transcript.items.length + this.pending.length + this.held.length - items.length;
+    const rows = items.map((item, index) => this.withRunFooter(c, this.row(c, item, items[index - 1], items[index + 1]), items, index, status));
+    const earlier = h_flex().id("earlier").justify_center().py(8).text_size(12).text_color(c.blue).cursor_pointer()
+      .on_click((_e, cx) => { this.firstShown = Math.max(0, (this.firstShown ?? 0) - SHOWN_STEP); this.isPinned = false; cx.notify(); })
+      .child(`Show earlier messages (${hidden})`);
+    const isTyping = status === "working";
+    const hasCard = status === "blocked" && Boolean(this.dialog);
+    this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (isTyping ? 1 : 0) + (hasCard ? 1 : 0) + 1;
+    return v_flex().id("conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
+      .px(14).pt(8).pb(10)
+      .on_scroll_wheel((_e, cx) => this.notePosition(cx))
+      .when(Boolean(this.error), (el) => el.child(div().p(10).text_color(c.meta).text_size(12.5).child(this.error)))
+      .when(hidden > 0, (el) => el.child(earlier))
+      .children(rows)
+      .when(isTyping, (el) => el.child(this.typing(c)))
+      .when(hasCard, (el) => el.child(this.dialogCard(c)))
+      .child(div().h(1));
+  }
+
+  withRunFooter(c, element, items, index, status) {
+    const item = items[index];
+    const isRunEnd = this.isOurs(item) && !this.isOurs(items[index + 1]);
+    const isLive = index === items.length - 1 && status === "working";
+    if (!isRunEnd || isLive) return element;
+    let start = index;
+    while (start > 0 && this.isOurs(items[start - 1])) start -= 1;
+    const run = items.slice(start, index + 1);
+    const tokens = runOutputTokens(this.transcript, run);
+    const label = [clock(item.at), tokens ? `${formatTokens(tokens)} tokens` : ""].filter(Boolean).join(" · ");
+    return v_flex().w_full().child(element).child(div().pl(12).pt(3).text_size(10.5).text_color(c.meta).child(label));
+  }
+
+  liveTokens() {
+    const items = this.transcript.items;
+    let start = items.length;
+    while (start > 0 && this.isOurs(items[start - 1])) start -= 1;
+    return runOutputTokens(this.transcript, items.slice(start));
+  }
+
+  row(c, item, previous, next) {
+    if (item.kind === ItemKind.User) return this.mine(c, item, previous);
+    if (item.kind === ItemKind.Bubble) return this.theirs(c, item, previous, next);
+    if (item.kind === ItemKind.Steps) return this.steps(c, item, previous);
+    return h_flex().justify_center().pt(10).pb(2)
+      .child(div().max_w(this.bubbleWidth()).text_size(11.5).text_color(c.meta).child(item.text));
+  }
+
+  bubbleWidth() {
+    return Math.max(240, this.size.width * BUBBLE_SHARE);
+  }
+
+  stamp(c, item, previous) {
+    const isNewMoment = !previous || !previous.at || !item.at || Date.parse(item.at) - Date.parse(previous.at) > STAMP_GAP_MS;
+    return isNewMoment && item.at
+      ? h_flex().justify_center().pt(14).pb(6).child(div().text_size(11).font_medium().text_color(c.meta).child(clock(item.at)))
+      : null;
+  }
+
+  mine(c, item, previous) {
+    const stamp = this.stamp(c, item, previous);
+    return v_flex().w_full().items_end().pt(stamp ? 0 : 10)
+      .when(Boolean(stamp), (el) => el.child(stamp))
+      .child(v_flex().max_w(this.bubbleWidth()).px(13).py(8).rounded(18).rounded_br(item.isPending ? 18 : 6)
+        .bg(item.isHeld ? c.field : c.blue).text_color(item.isHeld ? c.text : MESSAGE_TEXT)
+        .border_1().border_color(item.isHeld ? c.blueRing : c.blue).opacity(item.isPending ? 0.7 : 1)
+        .children(item.text.split("\n").map((line) => div().child(line || " "))))
+      .when(!item.isPending && !item.isHeld, (el) => el.child(div().pt(3).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at))))
+      .when(Boolean(item.isPending) && !item.isFailed, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
+      .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
+        .child(div().pr(4).text_color(c.meta).child("Waiting until done ·"))
+        .child(this.link(c, `now-${item.id}`, "Send now", (cx) => this.sendHeldNow(item.id, cx)))
+        .child(this.link(c, `edit-${item.id}`, "Edit", (cx) => this.editHeld(item.id, cx)))
+        .child(this.link(c, `del-${item.id}`, "Delete", (cx) => this.deleteHeld(item.id, cx), c.red))))
+      .when(Boolean(item.isFailed), (el) => el.child(h_flex().id(`retry-${item.id}`).pt(3).pr(4).gap(4).text_size(11).cursor_pointer()
+        .on_click((_e, cx) => this.retry(item.id, cx))
+        .child(div().text_color(c.red).child("Not delivered."))
+        .child(div().text_color(c.blue).child("Try again"))));
+  }
+
+  link(c, id, label, action, color) {
+    return div().id(id).px(5).py(1).rounded(6).text_color(color ?? c.blue).cursor_pointer()
+      .hover((s) => s.bg(c.press)).on_click((_e, cx) => action(cx)).child(label);
+  }
+
+  isOurs(item) {
+    return item?.kind === ItemKind.Bubble || item?.kind === ItemKind.Steps;
+  }
+
+  measureImages(cx) {
+    for (const item of this.transcript.items) {
+      const path = item.kind === ItemKind.Bubble ? item.text.trim().match(IMAGE_LINE)?.[2] : null;
+      if (path && !this.imageSizes.has(path)) this.measureImage(path, cx);
+    }
+  }
+
+  // GPUI's image() only loads files under Herdr's own folder, so anything elsewhere is copied in first.
+  async localImagePath(path) {
+    const root = `${appHome()}/`;
+    if (path.startsWith(root)) return path.slice(root.length);
+    const name = `${path.replace(/[^\w.-]+/g, "_").slice(-120)}`;
+    const relative = `data/claude-chat/images/${name}`;
+    await exec("sh", ["-c", 'mkdir -p "$(dirname "$2")" && cp -f "$1" "$2"', "copy", path, `${root}${relative}`]);
+    return relative;
+  }
+
+  measureImage(path, cx) {
+    this.imageSizes.set(path, null);
+    cx.spawn(async (cx) => {
+      const shown = await this.localImagePath(path).catch((error) => {
+        console.log(`claude-chat: couldn't copy image ${path}: ${error}`);
+        return null;
+      });
+      const result = await exec("sips", ["-g", "pixelWidth", "-g", "pixelHeight", path]);
+      const width = Number(result.stdout.match(/pixelWidth:\s*(\d+)/)?.[1]);
+      const height = Number(result.stdout.match(/pixelHeight:\s*(\d+)/)?.[1]);
+      this.imageSizes.set(path, width && height && shown ? { width, height, shown } : { isMissing: true });
+      cx.notify();
+    });
+  }
+
+  openViewer(path) {
+    const images = this.transcript.items
+      .map((i) => (i.kind === ItemKind.Bubble ? i.text.trim().match(IMAGE_LINE) : null))
+      .filter(Boolean)
+      .map(([, alt, imagePath]) => ({ alt, path: imagePath, ...this.imageSizes.get(imagePath) }))
+      .filter((img) => img.shown);
+    const index = Math.max(0, images.findIndex((img) => img.path === path));
+    openOverlay({ mod: "claude-chat-viewer", kind: "dialog", width: 0.92, height: 0.92, frame: "none", props: { images, index } });
+  }
+
+  picture(c, item) {
+    const [, alt, path] = item.text.trim().match(IMAGE_LINE);
+    const size = this.imageSizes.get(path);
+    if (!size || size.isMissing) {
+      return div().px(13).py(8).rounded(18).bg(c.theirs).text_size(12.5).text_color(c.meta).child(size?.isMissing ? `[missing image: ${alt || path}]` : "Loading image…");
+    }
+    const width = Math.min(this.bubbleWidth(), size.width / 2);
+    return div().id(`pic-${item.id}`).rounded(18).overflow_hidden().border_1().border_color(c.hairline).cursor_pointer()
+      .on_click(() => this.openViewer(path))
+      .child(image(size.shown).w(width).h((width * size.height) / size.width));
+  }
+
+  theirs(c, item, previous, next) {
+    const startsRun = !this.isOurs(previous);
+    const isFirstBubble = previous?.kind !== ItemKind.Bubble;
+    const isLastBubble = next?.kind !== ItemKind.Bubble;
+    const model = modelOf(item.model);
+    return v_flex().w_full().items_start().pt(isFirstBubble ? (startsRun ? 12 : 6) : 2)
+      .when(startsRun, (el) => el.child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name)))
+      .child(IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
+        : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
+          .rounded_tl(isFirstBubble ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
+          .bg(c.theirs).text_color(c.text)
+          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true)));
+  }
+
+  steps(c, item, previous) {
+    const isOpen = this.expanded.has(item.id);
+    const isRunning = item.steps.some((s) => s.output === null);
+    const hasError = item.steps.some((s) => s.isError);
+    const startsRun = !this.isOurs(previous);
+    const model = modelOf(item.model);
+    const title = h_flex().id(`toggle-${item.id}`).gap(6).items_center().cursor_pointer().py(3).px(10).rounded(12)
+      .text_size(12).text_color(hasError ? c.red : c.meta).hover((s) => s.bg(c.press))
+      .on_click((_e, cx) => this.toggle(item.id, cx))
+      .child(div().text_size(9).text_color(c.faint).child(isOpen ? "▼" : "▶"))
+      .child(div().child(stepsTitle(item.steps)))
+      .when(isRunning, (el) => el.child(div().w(5).h(5).rounded(3).bg(c.blue).loop("opacity", { from: 0.25, to: 1, period: 1000 })));
+    return v_flex().w_full().items_start().pt(startsRun ? 12 : 6)
+      .when(startsRun, (el) => el.child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name)))
+      .child(title)
+      .when(isOpen, (el) => el.child(v_flex().w_full().pl(16).pt(2).gap(1).children(item.steps.map((step) => this.step(c, step)))));
+  }
+
+  step(c, step) {
+    const isOpen = this.expanded.has(step.id);
+    const mono = settings().font_family ?? "Geist Mono";
+    const body = [stepDetail(step), step.output ?? "(still running)"].join("\n\n");
+    return v_flex().w_full().gap(3)
+      .child(h_flex().id(`step-${step.id}`).gap(6).items_center().cursor_pointer().py(2).px(10).rounded(10)
+        .text_size(12).text_color(step.isError ? c.red : c.meta).hover((s) => s.bg(c.press))
+        .on_click((_e, cx) => this.toggle(step.id, cx))
+        .child(div().text_size(9).text_color(c.faint).child(isOpen ? "▼" : "▶"))
+        .child(div().truncate().child(stepSummary(step))))
+      .when(isOpen, (el) => el.child(div().w_full().mb(4).px(12).py(10).rounded(12).bg(c.code).text_size(11.5).font_family(mono)
+        .child(TextView.markdown(`out-${step.id}`, fence(body)).selectable(true))));
+  }
+
+  dialogCard(c) {
+    const dialog = this.dialog;
+    const model = this.currentModel();
+    const mono = settings().font_family ?? "Geist Mono";
+    const option = (o) => v_flex().id(`opt-${o.number}`).w_full().px(14).py(9).gap(2).rounded(14)
+      .bg(c.canvas).border_1().border_color(c.hairline).cursor_pointer().opacity(this.isAnswering ? 0.5 : 1)
+      .hover((s) => s.border_color(c.blue).bg(c.press))
+      .on_click((_e, cx) => this.choose(o.number, cx))
+      .child(div().text_size(13.5).font_medium().text_color(c.blue).child(o.label))
+      .when(Boolean(o.detail), (el) => el.child(div().text_size(12).text_color(c.meta).child(o.detail)));
+    return v_flex().w_full().items_start().pt(12)
+      .child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name))
+      .child(v_flex().max_w(this.bubbleWidth()).w_full().px(12).py(12).gap(8).rounded(18).rounded_bl(6).bg(c.theirs)
+        .when(dialog.details.length > 0, (el) => el.child(div().w_full().px(10).py(8).rounded(10).bg(c.code)
+          .text_size(11.5).font_family(mono).text_color(c.text).child(dialog.details.join("\n"))))
+        .child(div().px(2).text_size(14).font_medium().text_color(c.text).child(dialog.question))
+        .children(dialog.options.map(option))
+        .child(div().px(2).text_size(11.5).text_color(c.meta).child("Or type an answer below.")));
+  }
+
+  typing(c) {
+    const dotOf = (period) => div().w(7).h(7).rounded(4).bg(c.meta).loop("opacity", { from: 0.25, to: 1, period });
+    const tokens = this.liveTokens();
+    return h_flex().pt(8).gap(8).items_center()
+      .child(h_flex().gap(4).px(14).py(12).rounded(18).rounded_bl(6).bg(c.theirs)
+        .child(dotOf(1100)).child(dotOf(1300)).child(dotOf(1500)))
+      .when(tokens > 0, (el) => el.child(div().text_size(11).text_color(c.meta).child(`↓ ${formatTokens(tokens)} tokens`)));
+  }
+
+  footer(c, status) {
+    const isBlocked = status === "blocked" && !this.dialog;
+    const name = this.currentModel().name;
+    const canSend = Boolean(this.hasDraft);
+    const suggestions = this.suggestions ?? [];
+    const plusButton = div().id("attach").flex_none().w(30).h(30).rounded(15).mb(4)
+      .flex().items_center().justify_center().bg(c.press).text_color(c.meta).text_size(18).cursor_pointer()
+      .hover((s) => s.bg(c.hairline))
+      .on_click((_e, cx) => this.pick(cx))
+      .child("+");
+    const suggestionList = v_flex().px(6).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
+      .children(suggestions.map((command, index) => h_flex().id(`cmd-${command.name}`).gap(10).items_center()
+        .px(10).py(6).rounded(9).cursor_pointer().bg(index === 0 ? c.press : c.field).hover((s) => s.bg(c.press))
+        .on_click((_e, cx) => this.complete(command, cx))
+        .child(div().flex_none().text_size(13).font_medium().text_color(c.text).child(`/${command.name}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.meta).child(command.description))
+        .child(div().flex_none().text_size(10.5).text_color(c.faint).child(command.source))));
+    const isWorking = status === "working";
+    const stopButton = div().id("stop").flex_none().w(30).h(30).rounded(15).mb(4)
+      .flex().items_center().justify_center().bg(c.text).cursor_pointer().hover((s) => s.opacity(0.85))
+      .on_click((_e, cx) => this.interrupt(cx))
+      .child(div().w(10).h(10).rounded(2).bg(c.canvas));
+    const sendButton = div().id("send").flex_none().w(30).h(30).rounded(15).mb(4)
+      .flex().items_center().justify_center()
+      .bg(canSend ? c.blue : c.faint).cursor_pointer()
+      .hover((s) => s.opacity(0.85))
+      .on_click((_e, cx) => this.submit(cx))
+      .child(svg("mods/claude-chat/icons/arrow-up.svg").size(16).text_color(MESSAGE_TEXT));
+    const isListening = this.voice?.state === "recording";
+    const micButton = div().id("mic").flex_none().w(30).h(30).rounded(15).flex().items_center().justify_center()
+      .cursor_pointer().when(isListening, (el) => el.bg(c.red)).when(!isListening, (el) => el.hover((s) => s.bg(c.press)))
+      .tooltip(isListening ? "Stop and transcribe" : "Dictate")
+      .on_click((_e, cx) => this.toggleVoice(cx))
+      .child(svg("mods/claude-chat/icons/mic.svg").size(17).text_color(isListening ? MESSAGE_TEXT : c.meta));
+    const field = h_flex().flex_1().items_end().gap(4).pl(4).pr(3).py(3).rounded(20).border_1()
+      .border_color(this.isDraftFocused ? c.blueRing : c.fieldBorder).bg(c.field)
+      .on_modifiers_changed((e) => { this.isShiftDown = e.modifiers.shift; })
+      .on_key_down((e, cx) => {
+        this.isShiftDown = e.modifiers.shift;
+        if (e.key === "enter" && e.modifiers.shift) {
+          this.draft.replace("\n");
+          cx.stop_propagation();
+        }
+        if (e.key === "tab" && (this.suggestions?.length ?? 0) > 0) {
+          this.complete(this.suggestions[0], cx);
+          cx.stop_propagation();
+        }
+      })
+      .child(div().flex_1().child(Textarea.new(this.draft).w_full().px(10).py(5).text_size(14).text_color(c.text)))
+      .child(micButton);
+    const voiceStrip = this.voiceStrip(c);
+    return v_flex().flex_none().px(12).pt(8).pb(12).gap(8).bg(c.header).border_t(1).border_color(c.hairline)
+      .when(isBlocked, (el) => el.child(h_flex().id("blocked").gap(8).px(12).py(8).rounded(14).bg(c.amberWash)
+        .cursor_pointer().text_size(12.5).text_color(c.text)
+        .on_click(() => this.openClaudeTerminal())
+        .child(div().w(7).h(7).rounded(4).bg(c.amber))
+        .child(div().flex_1().child(`${name} needs an answer in the terminal`))
+        .child(div().font_medium().text_color(c.blue).child("Open"))))
+      .when(suggestions.length > 0, (el) => el.child(suggestionList))
+      .when(Boolean(voiceStrip), (el) => el.child(voiceStrip))
+      .child(h_flex().items_end().gap(8).child(plusButton).child(field).child(isWorking && !canSend ? stopButton : sendButton));
+  }
+}

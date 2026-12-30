@@ -1,0 +1,17 @@
+#!/bin/sh
+# Claude Code hook (SessionStart, UserPromptSubmit): labels this Herdr terminal with the session's transcript so the
+# claude-chat panel can read it, and, while a chat panel is open on this terminal, reminds Claude to write for it.
+# Never fails the hook; prints only the chat reminder.
+[ -n "${HC_TERMINAL_ID:-}" ] && [ "${CLAUDE_CODE_ENTRYPOINT:-}" = cli ] || exit 0
+INPUT=$(cat)
+TRANSCRIPT=$(printf '%s' "$INPUT" | tr -d '\n' | sed -nE 's/.*[{,]"transcript_path":"([^"]*)".*/\1/p')
+EVENT=$(printf '%s' "$INPUT" | tr -d '\n' | sed -nE 's/.*[{,]"hook_event_name":"([^"]*)".*/\1/p')
+PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
+[ -n "$TRANSCRIPT" ] && hc label "$HC_TERMINAL_ID" "claude.transcript=$TRANSCRIPT" >/dev/null 2>&1
+FLAG="$HOME/.config/herdr-app/data/claude-chat/$HC_TERMINAL_ID.chat"
+if [ "$EVENT" = UserPromptSubmit ] && [ "$(cat "$FLAG" 2>/dev/null)" = on ]; then
+  cat <<'MSG'
+The user is reading this session in a chat panel, like a coworker on Slack. Each paragraph of your reply shows as its own chat bubble, and tool calls show separately as collapsed snippets. So write like a person chatting: short paragraphs, one thing per bubble, only what they should actually read. Don't narrate tool work or paste command output into prose; skip headings and long bullet walls unless the content needs them.
+MSG
+fi
+exit 0

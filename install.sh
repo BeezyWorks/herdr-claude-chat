@@ -1,0 +1,55 @@
+#!/bin/sh
+# Installs the Claude chat panel into the Herdr desktop app on this Mac. Safe to run again (after a git pull, say).
+#   1. Links the mods into Herdr, so a git pull updates them in place.
+#   2. Copies the Messages themes.
+#   3. Installs jq, plus ffmpeg and whisper.cpp for voice input, with Homebrew.
+#   4. Adds the hooks and status line to ~/.claude/settings.json (backed up first).
+set -eu
+REPO=$(cd "$(dirname "$0")" && pwd)
+HERDR="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
+SETTINGS="$HOME/.claude/settings.json"
+
+[ -d "$HERDR" ] || { echo "No Herdr app folder at $HERDR. Install and open Herdr first." >&2; exit 1; }
+
+mkdir -p "$HERDR/mods" "$HERDR/themes"
+for mod in "$REPO"/mods/*/; do
+  name=$(basename "$mod")
+  target="$HERDR/mods/$name"
+  if [ -e "$target" ] && [ ! -L "$target" ]; then
+    mv "$target" "$target.backup-$(date +%s)" && echo "Backed up your existing $name mod."
+  fi
+  ln -sfn "${mod%/}" "$target"
+done
+cp "$REPO"/themes/*.json "$HERDR/themes/"
+echo "Linked the mods and copied the themes."
+
+if command -v brew >/dev/null; then
+  for formula in jq ffmpeg whisper-cpp; do
+    brew list --formula "$formula" >/dev/null 2>&1 || brew install "$formula"
+  done
+else
+  echo "No Homebrew: install jq (needed), and ffmpeg + whisper-cpp (for voice input) yourself." >&2
+fi
+command -v jq >/dev/null || { echo "jq is needed to update $SETTINGS." >&2; exit 1; }
+
+mkdir -p "$(dirname "$SETTINGS")"
+[ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
+cp "$SETTINGS" "$SETTINGS.backup-claude-chat"
+HAS_STATUS_LINE=$(jq -r 'if .statusLine and (.statusLine.command // "" | test("usage-capture.sh") | not) then "yes" else "no" end' "$SETTINGS")
+jq --arg hooks "$REPO/hooks" --arg hasStatusLine "$HAS_STATUS_LINE" '
+  def ours: test("claude-chat|label-transcript.sh|open-chat.sh|usage-capture.sh");
+  def hook($file; $timeout): {hooks: [{type: "command", command: ("\u0027" + $hooks + "/" + $file + "\u0027"), timeout: $timeout}]};
+  def without_ours: map(.hooks |= map(select(.command | ours | not))) | map(select(.hooks | length > 0));
+  .hooks.SessionStart = ((.hooks.SessionStart // []) | without_ours) + [hook("label-transcript.sh"; 5), hook("open-chat.sh"; 10)]
+  | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) | without_ours) + [hook("label-transcript.sh"; 5)]
+  | if $hasStatusLine == "yes" then . else .statusLine = {type: "command", command: ("\u0027" + $hooks + "/usage-capture.sh\u0027"), padding: 0} end
+' "$SETTINGS.backup-claude-chat" > "$SETTINGS"
+echo "Added the hooks to $SETTINGS (the old copy is $SETTINGS.backup-claude-chat)."
+if [ "$HAS_STATUS_LINE" = yes ]; then
+  echo "You already have a status line, so it was left alone. The usage rings stay empty until you call" >&2
+  echo "  $REPO/hooks/usage-capture.sh  from it (pipe it the same JSON)." >&2
+fi
+
+echo
+echo "Done. Start a new Claude session in Herdr and it opens as a chat."
+echo "Optional: pick the messages-light / messages-dark themes in your Herdr layout to match the chat."
