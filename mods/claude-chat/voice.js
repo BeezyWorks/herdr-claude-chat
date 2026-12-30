@@ -28,12 +28,21 @@ function ensureModel() {
   return modelDownload;
 }
 
+// ffmpeg's first input is often a silent virtual device (Teams, Zoom), so record from the Mac's chosen input by name.
+async function defaultInput() {
+  const result = await sh("system_profiler SPAudioDataType 2>/dev/null | grep -B12 'Default Input Device: Yes' | grep -E '^ {8}[^ ].*:$' | tail -1", 20000);
+  const name = result.stdout.trim().replace(/:$/, "");
+  return name || "0";
+}
+
 export async function startRecording() {
   ensureModel().catch(() => {});
   const ffmpeg = await firstExisting(FFMPEG_CANDIDATES);
   if (!ffmpeg) throw new Error("ffmpeg isn't installed (brew install ffmpeg)");
   const path = `${voiceFolder()}/take-${Date.now()}.wav`;
-  const result = await sh(`mkdir -p ${quote(voiceFolder())} && ${quote(ffmpeg)} -nostdin -loglevel error -f avfoundation -i ':0'`
+  const input = await defaultInput();
+  // ffmpeg alone is backgrounded so $! is its pid; stopping it is what finishes the file.
+  const result = await sh(`mkdir -p ${quote(voiceFolder())}; ${quote(ffmpeg)} -nostdin -loglevel error -f avfoundation -i ${quote(`:${input}`)}`
     + ` -ar 16000 -ac 1 -y ${quote(path)} >/dev/null 2>${quote(path)}.log & echo $!`);
   const pid = Number(result.stdout.trim());
   if (!pid) throw new Error(`Couldn't start recording: ${result.stderr.trim()}`);
