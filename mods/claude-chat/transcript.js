@@ -94,7 +94,8 @@ function addAssistant(transcript, entry) {
   }
   for (const block of entry.message?.content ?? []) {
     if (block.type === "text") addBubbles(transcript, entry, block.text);
-    if (block.type === "tool_use") addStep(transcript, entry, block);
+    if (block.type === "tool_use" && block.name === "SubagentHandback" && transcript.isSidechainKept) addBubbles(transcript, entry, String(block.input?.message ?? block.input?.report ?? ""));
+    else if (block.type === "tool_use") addStep(transcript, entry, block);
   }
 }
 

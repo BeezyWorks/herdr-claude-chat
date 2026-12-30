@@ -14,6 +14,7 @@ import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 import { findHelperFile } from "./helpers.js";
+import { sheetLayout, SHEET_BAR_HEIGHT, BACKGROUND_LIST_WIDTH, BackgroundKind, backgroundState, backgroundStateKey, backgroundSheetKey, defaultSelection, openBackground } from "./background.js";
 
 // macOS's San Francisco, as Messages uses.
 const SYSTEM_FONT = ".SystemUIFont";
@@ -54,7 +55,6 @@ const PICKER_CONTEXT = "ClaudeChatPicker";
 const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
 const COPIED_MS = 1500;
 const HELPER_POLL_MS = 1500;
-const HELPERS_SHEET_HEIGHT = 420;
 const helperStatusKey = (terminal) => `claude-chat.helpers.${terminal}`;
 const RAIL_HEADER_HEIGHT = 56;
 // A reply starts with this line, then the message: "> ↩ <the start of the message it answers>".
@@ -83,10 +83,11 @@ const snippetOf = (text) => {
 };
 const HEADER_HEIGHT = 48;
 const SHEET_SHARE = 0.62;
+const BACKGROUND_SHARE = 0.72;
+const TASK_PREVIEW_LINES = 6;
 const SHEET_MS = 240;
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const USAGE_SHEET_HEIGHT = 470;
-const SHEET_BAR_HEIGHT = 34;
 const SHEETS_KEY = "claude-chat.sheets";
 const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 const DELIVERY_WAIT_MS = 20000;
@@ -129,16 +130,6 @@ const clock = (at) => {
 
 // A gray sheet with the white terminal set into it, so it stands apart from the white chat.
 // Square on top so it hangs from the header; the bar mod rounds the bottom.
-function sheetLayout({ terminal, content, title, isOwned, key, at, width, height, surface }) {
-  return {
-    type: "column",
-    children: [
-      { type: "column", background: surface, padding: [8, 10], children: [{ type: "block", radius: 10, border: { width: 1, color: "border" }, content: content ?? { terminal } }] },
-      { type: "block", size: { px: SHEET_BAR_HEIGHT }, content: { mod: "claude-chat-bar", props: { title, terminal, content, isOwned, key, at, width, height, surface } } },
-    ],
-  };
-}
-
 export default class ClaudeChat extends View {
   init(_props, cx) {
     this.terminal = props()?.terminal ?? null;
@@ -146,6 +137,7 @@ export default class ClaudeChat extends View {
     this.held = [];
     this.size = { width: 600, height: 800 };
     if (props()?.helper) return this.initHelper(cx);
+    if (props()?.background || props()?.scriptHeader || props()?.emptyBackground) return this.initBackgroundPart(cx);
     this.transcript = emptyTranscript();
     this.path = null;
     this.expanded = new Set();
@@ -360,7 +352,8 @@ export default class ClaudeChat extends View {
     const { [this.terminal]: _taken, ...rest } = requests;
     setShared(OPEN_SHEET_KEY, rest);
     if (name === "usage") this.setUsageOpen(true, cx);
-    else if (name === "helpers") this.setHelpersOpen(true, cx);
+    else if (name === "helpers") this.openBackgroundWindow(null);
+    else if (name?.startsWith("background:")) this.openBackgroundWindow(name.slice("background:".length));
     else this.setDropOpen(name || null, cx);
   }
 
@@ -900,7 +893,77 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
-  // The same view, opened as a small read-only window on one helper's conversation.
+  // The pieces of the "In the background" window other than a helper's conversation: the list, a script's header,
+  // and the empty state. They read everything from what the chat publishes in shared state.
+  initBackgroundPart(cx) {
+    const p = props();
+    this.part = p.background ? "list" : p.scriptHeader ? "script" : "empty";
+    this.selected = p.background?.selected ?? p.scriptHeader?.id ?? null;
+    this.geometry = p.background?.geometry ?? null;
+    this.partError = p.scriptHeader?.error ?? null;
+    if (this.part !== "empty") cx.timer.every(1000, (cx) => cx.notify());
+  }
+
+  renderPart() {
+    const c = this.palette();
+    const root = v_flex().id("part-root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT);
+    if (this.part === "list") return root.child(this.backgroundList(c));
+    if (this.part === "script") return root.child(this.scriptHeader(c));
+    const hasItems = backgroundState(this.terminal).items.length > 0;
+    return root.items_center().justify_center().child(div().text_size(13).text_color(c.meta)
+      .child(hasItems ? "Pick a helper or script on the left." : "Nothing running in the background."));
+  }
+
+  backgroundList(c) {
+    const items = backgroundState(this.terminal).items;
+    const now = Date.now();
+    const elapsed = (h) => {
+      const seconds = Math.max(0, Math.round(((h.endedAt ? Date.parse(h.endedAt) : now) - Date.parse(h.startedAt)) / 1000));
+      return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+    };
+    const statusColor = (h) => ({ [HelperStatus.Running]: c.blue, [HelperStatus.Done]: c.green, [HelperStatus.Failed]: c.red }[h.status]);
+    const row = (h) => {
+      const isSelected = h.id === this.selected;
+      const isHelper = h.kind === BackgroundKind.Helper;
+      const tint = isHelper ? modelOf(h.model).color : c.teal;
+      const detail = isHelper ? `${modelOf(h.model).name} · ${elapsed(h)}` : `${h.status === HelperStatus.Running ? elapsed(h) : h.status}`;
+      return h_flex().id(`bg-${h.id}`).gap(9).items_center().px(9).py(7).rounded(10).cursor_pointer()
+        .bg(isSelected ? `${tint}22` : c.canvas).hover((s) => s.bg(isSelected ? `${tint}22` : c.press))
+        .on_click(() => { if (!isSelected) openBackground(this.terminal, h.id, this.geometry); })
+        .child(div().relative().flex_none().w(26).h(26).rounded(8).bg(`${tint}2E`).flex().items_center().justify_center()
+          .child(svg(isHelper ? "mods/claude-chat/icons/bot.svg" : "mods/claude-chat/icons/square-terminal.svg").size(13).text_color(tint))
+          .child(div().absolute().right(-2).bottom(-2).w(9).h(9).rounded(5).border_2().border_color(c.canvas).bg(statusColor(h))
+            .when(h.status === HelperStatus.Running, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1000 }))))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().text_size(12.5).font_medium().text_color(c.text).child(h.description))
+          .child(div().truncate().text_size(10.5).text_color(c.meta).child(detail)));
+    };
+    const section = (title, count) => h_flex().px(9).pt(10).pb(3).gap(6).items_center()
+      .child(div().text_size(10).font_semibold().text_color(c.meta).child(title.toUpperCase()))
+      .child(div().text_size(10).text_color(c.faint).child(String(count)));
+    const helpers = items.filter((i) => i.kind === BackgroundKind.Helper);
+    const scripts = items.filter((i) => i.kind === BackgroundKind.Script);
+    const running = items.filter((i) => i.status === HelperStatus.Running).length;
+    return v_flex().size_full().bg(c.header)
+      .child(v_flex().flex_none().px(12).pt(12).pb(4)
+        .child(div().text_size(14).font_semibold().text_color(c.text).child("In the background"))
+        .child(div().text_size(11).text_color(c.meta).child(running > 0 ? `${running} running` : "All done")))
+      .child(v_flex().id("bg-list").flex_1().min_h(0).px(5).pb(8).overflow_y_scrollbar()
+        .when(helpers.length > 0, (el) => el.child(section("Helpers", helpers.length)).children(helpers.map(row)))
+        .when(scripts.length > 0, (el) => el.child(section("Scripts", scripts.length)).children(scripts.map(row))));
+  }
+
+  scriptHeader(c) {
+    const script = backgroundState(this.terminal).items.find((i) => i.id === this.selected);
+    if (!script) return div();
+    return this.railHeader(c, {
+      eyebrow: "Script", icon: "mods/claude-chat/icons/square-terminal.svg", tint: c.teal,
+      title: script.description, subtitle: this.partError ? `Couldn't show its output: ${this.partError}` : script.command,
+      isMono: !this.partError, status: script.status,
+    });
+  }
+
+  // The same view, opened on one helper's conversation, with a box that passes messages to it through the main chat.
   initHelper(cx) {
     this.helper = props().helper;
     this.transcript = emptyTranscript({ isSidechainKept: true });
@@ -911,6 +974,10 @@ export default class ClaudeChat extends View {
     this.isPinned = true;
     this.childCount = 0;
     this.scroll = ScrollHandle.new();
+    this.helperDraft = TextareaState.new({ placeholder: `Message this helper (${modelOf(this.helper.parentModel).name} passes it on)` });
+    this.helperDraft.set_auto_grow(1, 5);
+    this.helperDraft.on("submit", (_e, cx) => this.relayToHelper(cx));
+    this.relayed = [];
     this.refreshHelper(cx);
     cx.timer.every(HELPER_POLL_MS, (cx) => this.refreshHelper(cx));
   }
@@ -971,12 +1038,48 @@ export default class ClaudeChat extends View {
       eyebrow: `Helper · ${model.name}`, icon: "mods/claude-chat/icons/bot.svg", tint: model.color,
       title: this.helper.description, subtitle: `${this.helper.type} · started by ${modelOf(this.helper.parentModel).name}`, status,
     });
+    this.helperTint = model.color;
     return v_flex().id("helper-root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .child(header)
-      .child(this.conversation(c, status === HelperStatus.Running ? "working" : "idle"))
-      .child(div().flex_none().px(14).py(7).bg(c.header).border_t(1).border_color(c.hairline).text_size(11).text_color(c.meta)
-        .child("Read-only: you can watch this helper, not talk to it."));
+      .child(v_flex().flex_1().min_h(0).bg(`${model.color}0D`)
+        .child(this.conversation(c, status === HelperStatus.Running ? "working" : "idle")))
+      .child(this.helperComposer(c, model));
+  }
+
+  helperComposer(c, model) {
+    const parent = modelOf(this.helper.parentModel).name;
+    const send = (cx) => this.relayToHelper(cx);
+    return v_flex().flex_none().px(10).pt(8).pb(8).gap(5).bg(c.header).border_t(1).border_color(`${model.color}55`)
+      .when(this.relayed.length > 0, (el) => el.child(div().px(4).text_size(10.5).text_color(c.meta)
+        .child(this.relayError ?? `Sent to ${parent} to pass on: "${this.relayed.at(-1)}"`)))
+      .child(h_flex().gap(8).items_end()
+        .child(div().flex_1().min_w(0).px(10).py(5).rounded(16).bg(c.field).border_1().border_color(`${model.color}66`)
+          .child(Textarea.new(this.helperDraft).w_full().text_size(13.5).text_color(c.text)))
+        .child(div().id("helper-send").flex_none().w(28).h(28).rounded(14).bg(model.color).flex().items_center().justify_center()
+          .cursor_pointer().tooltip(`Send to ${parent}, who passes it to this helper`).on_click((_e, cx) => send(cx))
+          .child(svg("mods/claude-chat/icons/arrow-up.svg").size(15).text_color(MESSAGE_TEXT))))
+      .child(div().px(4).text_size(10).text_color(c.faint)
+        .child(`Helpers only talk to ${parent}. What you write here goes to ${parent} in the main chat, who forwards it.`));
+  }
+
+  relayToHelper(cx) {
+    const text = this.helperDraft.value().trim();
+    if (!text) return;
+    const target = this.helper.agentId ?? this.helper.id;
+    const message = `To helper "${this.helper.description}" (${target}): ${text}`;
+    this.helperDraft.set_value("");
+    this.relayed.push(text.length > 60 ? `${text.slice(0, 60)}…` : text);
+    this.relayError = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      const result = await hc(["send", this.terminal, message]);
+      if (result.code !== 0) {
+        this.relayError = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
+        this.helperDraft.set_value(text);
+      }
+      cx.notify();
+    });
   }
 
   helpers() {
@@ -989,44 +1092,50 @@ export default class ClaudeChat extends View {
       ...this.scripts().map((x) => [x.id, x.status]),
     ]);
     const key = JSON.stringify(statuses);
-    if (key === this.publishedHelpers) return;
-    this.publishedHelpers = key;
-    setShared(helperStatusKey(this.terminal), statuses);
+    if (key !== this.publishedHelpers) {
+      this.publishedHelpers = key;
+      setShared(helperStatusKey(this.terminal), statuses);
+    }
+    this.publishBackground();
+  }
+
+  publishBackground() {
+    const pick = (h, kind) => ({ kind, id: h.id, description: h.description, status: h.status, startedAt: h.startedAt, endedAt: h.endedAt,
+      ...(kind === BackgroundKind.Helper ? { type: h.type, model: h.model, prompt: h.prompt, agentId: h.agentId } : { command: h.command, outputPath: h.outputPath, taskId: h.taskId }) });
+    const state = {
+      items: [...this.helpers().map((h) => pick(h, BackgroundKind.Helper)), ...this.scripts().map((x) => pick(x, BackgroundKind.Script))],
+      sessionPath: this.path, parentModel: this.currentModel().key,
+    };
+    const key = JSON.stringify(state);
+    if (key === this.publishedBackground) return;
+    this.publishedBackground = key;
+    setShared(backgroundStateKey(this.terminal), state);
+  }
+
+  backgroundGeometry() {
+    const zoom = Number(settings().zoom) || 1;
+    const bounds = this.headerBounds;
+    const width = bounds ? bounds.width / zoom : this.size.width;
+    const height = Math.round(this.size.height * BACKGROUND_SHARE);
+    const at = bounds ? { x: bounds.x / zoom, y: (bounds.y + bounds.height) / zoom } : undefined;
+    return { at, width, height, surface: this.palette().code };
+  }
+
+  openBackgroundWindow(selected) {
+    this.publishBackground();
+    const items = backgroundState(this.terminal).items;
+    openBackground(this.terminal, selected ?? defaultSelection(items), this.backgroundGeometry())
+      .catch((error) => console.log(`claude-chat: couldn't open the background window: ${error}`));
+  }
+
+  toggleBackgroundWindow() {
+    const id = this.openSheetId(`background-${this.terminal}`);
+    if (id) closeOverlay(id);
+    else this.openBackgroundWindow(null);
   }
 
   scripts() {
     return [...(this.transcript?.scripts?.values() ?? [])].reverse();
-  }
-
-  openHelper(helper) {
-    const props = { terminal: this.terminal, helper: { id: helper.id, description: helper.description, type: helper.type,
-      model: helper.model, prompt: helper.prompt, agentId: helper.agentId, sessionPath: this.path, parentModel: this.currentModel().key } };
-    this.showTerminal({ key: `sheet-helper-${helper.id}`, title: `Helper · ${helper.description}`, isOwned: false,
-      content: { mod: "claude-chat", props } });
-  }
-
-  openScript(script, cx) {
-    const machine = machineOf(this.terminal);
-    this.scriptViewers ??= new Map();
-    cx.spawn(async (cx) => {
-      const existing = this.scriptViewers.get(script.id);
-      const isAlive = existing && terminals().some((t) => t.address === existing && t.state !== "finished");
-      const address = isAlive ? existing : await this.startScriptViewer(script, machine);
-      if (!address) {
-        cx.notify();
-        return;
-      }
-      this.scriptViewers.set(script.id, address);
-      this.showTerminal({ terminal: address, title: `Script · ${script.description}`, isOwned: true });
-    });
-  }
-
-  async startScriptViewer(script, machine) {
-    const tail = `tail -n +1 -f '${script.outputPath.replaceAll("'", "'\\''")}'`;
-    const result = await hc(["run", "--json", "--bg", "--no-parent", ...(machine ? ["--on", machine] : []), tail]);
-    const address = result.code === 0 ? JSON.parse(result.stdout).address : null;
-    if (!address) this.error = `Couldn't show the script: ${(result.stderr || result.stdout).trim()}`;
-    return address;
   }
 
   pins() {
@@ -1056,66 +1165,6 @@ export default class ClaudeChat extends View {
     return v_flex().gap(8).children(this.pins().map(card));
   }
 
-  setHelpersOpen(isOpen, cx) {
-    this.isHelpersOpen = isOpen;
-    if (isOpen) {
-      this.setUsageOpen(false, cx);
-      this.setDropOpen(null, cx);
-      this.isHelpersShown = true;
-      cx.timer.after(16, (cx) => { this.isHelpersDropped = true; cx.notify(); });
-    } else {
-      this.isHelpersDropped = false;
-      cx.timer.after(SHEET_MS, (cx) => { if (!this.isHelpersOpen) { this.isHelpersShown = false; cx.notify(); } });
-    }
-    cx.notify();
-  }
-
-  helpersSheet(c) {
-    const isDropped = Boolean(this.isHelpersDropped);
-    const now = Date.now();
-    const elapsed = (h) => {
-      const seconds = Math.max(0, Math.round(((h.endedAt ? Date.parse(h.endedAt) : now) - Date.parse(h.startedAt)) / 1000));
-      return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
-    };
-    const statusColor = (h) => ({ [HelperStatus.Running]: c.blue, [HelperStatus.Done]: c.green, [HelperStatus.Failed]: c.red }[h.status]);
-    const row = (h) => h_flex().id(`helper-${h.id}`).gap(10).items_center().px(10).py(8).rounded(12).cursor_pointer()
-      .hover((s) => s.bg(c.press)).on_click((_e, cx) => { this.openHelper(h); this.setHelpersOpen(false, cx); })
-      .child(div().flex_none().w(8).h(8).rounded(4).bg(statusColor(h))
-        .when(h.status === HelperStatus.Running, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 1000 })))
-      .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(h.description))
-        .child(div().truncate().text_size(11).text_color(c.meta)
-          .child([h.type, modelOf(h.model).name, elapsed(h), h.status === HelperStatus.Running ? "working" : h.status].join(" · "))))
-      .child(div().flex_none().text_size(11.5).font_medium().text_color(c.blue).child(h.status === HelperStatus.Running ? "Watch" : "Open"));
-    const scriptRow = (x) => h_flex().id(`script-${x.id}`).gap(10).items_center().px(10).py(8).rounded(12).cursor_pointer()
-      .hover((s) => s.bg(c.press)).on_click((_e, cx) => { this.openScript(x, cx); this.setHelpersOpen(false, cx); })
-      .child(div().flex_none().w(8).h(8).rounded(4).bg(statusColor(x))
-        .when(x.status === HelperStatus.Running, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 1000 })))
-      .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(x.description))
-        .child(div().truncate().text_size(11).text_color(c.meta).font_family("SF Mono").child(x.command)))
-      .child(div().flex_none().text_size(11).text_color(c.meta).child(x.status === HelperStatus.Running ? elapsed(x) : x.status))
-      .child(div().flex_none().text_size(11.5).font_medium().text_color(c.blue).child("Show"));
-    const section = (title) => div().px(10).pt(8).pb(2).text_size(10.5).font_semibold().text_color(c.meta).child(title.toUpperCase());
-    const helpers = this.helpers();
-    const scripts = this.scripts();
-    const running = [...helpers, ...scripts].filter((h) => h.status === HelperStatus.Running).length;
-    const card = v_flex().w_full().px(12).pt(12).pb(8).gap(2).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
-      .child(h_flex().px(6).pb(2).items_center()
-        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child("In the background"))
-        .child(div().text_size(11.5).text_color(c.meta).child(running > 0 ? `${running} running` : "All done")))
-      .child(v_flex().id("helpers-list").max_h(HELPERS_SHEET_HEIGHT - 60).overflow_y_scrollbar()
-        .when(helpers.length > 0, (el) => el.child(section("Helpers")).children(helpers.map(row)))
-        .when(scripts.length > 0, (el) => el.child(section("Scripts")).children(scripts.map(scriptRow))));
-    const backdrop = div().id("helpers-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
-      .bg("#00000033").opacity(isDropped ? 1 : 0).transition("opacity", SHEET_MS)
-      .on_click((_e, cx) => this.setHelpersOpen(false, cx));
-    const sheet = div().absolute().left(0).right(0).top(HEADER_HEIGHT).overflow_hidden()
-      .h(isDropped ? HELPERS_SHEET_HEIGHT : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
-      .child(card);
-    return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
-  }
-
   agent() {
     return agents().find((a) => a.address === this.terminal) ?? null;
   }
@@ -1132,6 +1181,7 @@ export default class ClaudeChat extends View {
 
   render() {
     if (this.helper) return this.renderHelper();
+    if (this.part) return this.renderPart();
     const c = this.palette();
     const status = this.agent()?.status ?? "unknown";
     return v_flex().id("root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
@@ -1142,7 +1192,6 @@ export default class ClaudeChat extends View {
       .child(this.conversation(c, status))
       .child(this.footer(c, status))
       .when(Boolean(this.isUsageShown), (el) => el.child(this.usageSheet(c)))
-      .when(Boolean(this.isHelpersShown), (el) => el.child(this.helpersSheet(c)))
       .when(Boolean(this.dropShown), (el) => el.child(this.dropSheet(c)));
   }
 
@@ -1157,8 +1206,8 @@ export default class ClaudeChat extends View {
   helpersButton(c) {
     const running = [...this.helpers(), ...this.scripts()].filter((h) => h.status === HelperStatus.Running).length;
     return div().relative().child(this.iconButton(c, "helpers-toggle", "mods/claude-chat/icons/layers.svg",
-      running > 0 ? `${running} running in the background` : "Helpers and scripts", Boolean(this.isHelpersOpen),
-      (cx) => this.setHelpersOpen(!this.isHelpersOpen, cx)))
+      running > 0 ? `${running} running in the background` : "Helpers and scripts", Boolean(this.openSheetId(`background-${this.terminal}`)),
+      () => this.toggleBackgroundWindow()))
       .when(running > 0, (el) => el.child(div().absolute().top(-2).right(-2).min_w(14).h(14).px(3).rounded(7).bg(c.blue)
         .flex().items_center().justify_center().text_size(9).font_semibold().text_color(MESSAGE_TEXT).child(String(running))));
   }
@@ -1216,7 +1265,6 @@ export default class ClaudeChat extends View {
   setUsageOpen(isOpen, cx) {
     this.isUsageOpen = isOpen;
     if (isOpen) {
-      if (this.isHelpersOpen) this.setHelpersOpen(false, cx);
       if (this.drop) this.setDropOpen(null, cx);
       this.isUsageShown = true;
       this.refreshUsage(cx);
@@ -1368,7 +1416,28 @@ export default class ClaudeChat extends View {
       : null;
   }
 
+  // In a helper's window every "user" message came from the main Claude: the first is its task.
+  fromParent(c, item) {
+    const parent = modelOf(this.helper.parentModel).name;
+    const tint = this.helperTint ?? c.blue;
+    const isTask = this.transcript.items.find((i) => i.kind === ItemKind.User) === item;
+    const lines = item.text.trim().split("\n");
+    const isLong = lines.length > TASK_PREVIEW_LINES;
+    const isOpen = this.expanded.has(item.id);
+    const shown = isLong && !isOpen ? `${lines.slice(0, TASK_PREVIEW_LINES).join("\n")}…` : item.text.trim();
+    return v_flex().id(`row-${item.id}`).w_full().pt(12).pb(2).child(v_flex().w_full().gap(6).px(12).py(10).rounded(14)
+      .bg(c.canvas).border_1().border_color(`${tint}55`)
+      .child(h_flex().gap(6).items_center()
+        .child(svg(isTask ? "mods/claude-chat/icons/layers.svg" : "mods/claude-chat/icons/message-square.svg").size(12).text_color(tint))
+        .child(div().flex_1().text_size(10.5).font_semibold().text_color(tint).child(isTask ? `TASK FROM ${parent.toUpperCase()}` : `MESSAGE FROM ${parent.toUpperCase()}`))
+        .child(div().text_size(10.5).text_color(c.meta).child(clock(item.at))))
+      .child(TextView.markdown(`task-${item.id}`, shown).selectable(true))
+      .when(isLong, (el) => el.child(div().id(`task-more-${item.id}`).text_size(11.5).font_medium().text_color(tint).cursor_pointer()
+        .on_click((_e, cx) => this.toggle(item.id, cx)).child(isOpen ? "Show less" : `Show all ${lines.length} lines`))));
+  }
+
   mine(c, item, previous) {
+    if (this.helper) return this.fromParent(c, item);
     const stamp = this.stamp(c, item, previous);
     const { quote, body } = splitReply(item.text);
     const isSettled = !item.isPending && !item.isHeld;
@@ -1506,7 +1575,7 @@ export default class ClaudeChat extends View {
     const bubble = IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
       : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
         .rounded_tl(isFirstBubble && !quote ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
-        .bg(isImportant ? c.amberWash : c.theirs).text_color(c.text)
+        .bg(isImportant ? c.amberWash : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
         .when(isImportant, (el) => el.border_1().border_color(`${c.amber}88`))
         .child(TextView.markdown(`md-${item.id}`, body).selectable(true));
     const tag = (icon, color, label) => h_flex().gap(4).items_center().px(12).pb(3)
