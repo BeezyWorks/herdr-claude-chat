@@ -76,6 +76,7 @@ const CHUNK_BYTES = 6000000;
 // Another Mac's transcript comes over a link that can be slow (tens of KB/s over the tailnet), so it comes in smaller
 // pieces with more time each, and a first look reads only its tail.
 const REMOTE_CHUNK_BYTES = 500000;
+const SEND_RETRY_DELAYS_MS = [3000, 10000, 30000, 60000, 120000];
 const REMOTE_TAIL_BYTES = 1500000;
 const CHUNK_TIMEOUT_MS = 30000;
 const REMOTE_CHUNK_TIMEOUT_MS = 60000;
@@ -749,7 +750,7 @@ export default class ClaudeChat extends View {
   }
 
   visibleItems() {
-    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed, isStranded: p.isStranded, isMidTurn: p.isMidTurn }));
+    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed, isRetrying: p.isRetrying, isMidTurn: p.isMidTurn }));
     const held = this.held.map((h) => ({ kind: ItemKind.User, id: h.id, text: h.text, at: h.at, isHeld: true }));
     return [...this.transcript.items, ...pending, ...held].slice(this.firstShown ?? 0);
   }
@@ -1337,36 +1338,38 @@ export default class ClaudeChat extends View {
     }
   }
 
-  // A send over a slow link can time out after hc pasted the text but before it pressed Enter.
-  async settleBrokenSend(message, error, cx) {
-    this.logSend(`send failed: ${error}`, message.text);
-    const isStranded = await this.isInPromptBox(message.text).catch(() => false);
-    message.isStranded = isStranded;
-    message.isFailed = !isStranded;
+  // A send over a slow link can time out after hc pasted the text but before it pressed Enter, so a retry first
+  // finishes a half-delivered send rather than typing it again.
+  async settleBrokenSend(message, error, cx, attempt = 0) {
+    this.logSend(`send failed (try ${attempt + 1}): ${error}`, message.text);
+    if (attempt >= SEND_RETRY_DELAYS_MS.length) {
+      message.isFailed = true;
+      cx.notify();
+      return;
+    }
+    message.isRetrying = true;
     cx.notify();
+    cx.timer.after(SEND_RETRY_DELAYS_MS[attempt], (cx) => cx.spawn(async (cx) => {
+      if (!this.pending.includes(message)) return;
+      try {
+        if (await this.isInPromptBox(message.text)) {
+          await hc(["keys", this.terminal, "enter"]);
+          this.logSend("sent by pressing Enter on the half-delivered text", message.text);
+          this.checkDelivery(message, cx);
+        } else {
+          await this.deliver(message, cx);
+        }
+      } catch (retryError) {
+        await this.settleBrokenSend(message, retryError, cx, attempt + 1);
+      }
+    }));
   }
 
   async isInPromptBox(text) {
     const screen = (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
-    const typed = screen.split("\n").find((line) => line.startsWith("❯ "));
     const squash = (value) => value.replace(/\s+/g, " ").trim();
-    return Boolean(typed) && squash(text).startsWith(squash(typed.slice(2)).slice(0, 40)) && squash(typed.slice(2)).length > 0;
-  }
-
-  submitStranded(id, cx) {
-    const message = this.pending.find((p) => p.id === id);
-    if (!message) return;
-    message.isStranded = false;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        await hc(["keys", this.terminal, "enter"]);
-        this.logSend("sent by pressing Enter", message.text);
-        this.checkDelivery(message, cx);
-      } catch (error) {
-        await this.settleBrokenSend(message, error, cx);
-      }
-    });
+    const typed = squash(screen.split("\n").find((line) => line.startsWith("❯ "))?.slice(2) ?? "");
+    return typed.length > 0 && squash(text).startsWith(typed.slice(0, 40));
   }
 
   // Claude reads a message sent mid-turn only at its next step, which can be minutes away, so it isn't called lost
@@ -1994,8 +1997,8 @@ export default class ClaudeChat extends View {
         .when(isSettled && !this.helper, (el) => el.child(this.pinButton(c, item)).child(this.copyButton(c, item)))
         .when(isSettled, (el) => el.child(this.replyButton(c, item))).child(bubble))
       .when(!item.isPending && !item.isHeld, (el) => el.child(div().pt(3).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at))))
-      .when(Boolean(item.isPending) && !item.isFailed && !item.isStranded && !item.isMidTurn, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
-      .when(Boolean(item.isPending) && !item.isFailed && !item.isStranded && Boolean(item.isMidTurn), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
+      .when(Boolean(item.isPending) && !item.isFailed && !item.isMidTurn, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child(item.isRetrying ? "Sending… (slow link, still trying)" : "Sending…")))
+      .when(Boolean(item.isPending) && !item.isFailed && Boolean(item.isMidTurn), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
         .child(div().pr(4).text_color(c.meta).child("Claude reads it at its next step ·"))
         .child(this.link(c, `now-${item.id}`, "Interrupt and send now", (cx) => this.interrupt(cx)))))
       .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
@@ -2003,9 +2006,6 @@ export default class ClaudeChat extends View {
         .child(this.link(c, `now-${item.id}`, "Send now", (cx) => this.sendHeldNow(item.id, cx)))
         .child(this.link(c, `edit-${item.id}`, "Edit", (cx) => this.editHeld(item.id, cx)))
         .child(this.link(c, `del-${item.id}`, "Delete", (cx) => this.deleteHeld(item.id, cx), c.red))))
-      .when(Boolean(item.isStranded), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
-        .child(div().pr(4).text_color(c.meta).child("Typed into the terminal but not sent ·"))
-        .child(this.link(c, `enter-${item.id}`, "Send it", (cx) => this.submitStranded(item.id, cx)))))
       .when(Boolean(item.isFailed), (el) => el.child(h_flex().id(`retry-${item.id}`).pt(3).pr(4).gap(4).text_size(11).cursor_pointer()
         .on_click((_e, cx) => this.retry(item.id, cx))
         .child(div().text_color(c.red).child("Not delivered."))
