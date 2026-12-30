@@ -11,6 +11,7 @@ import { readUsage, levelColor } from "./usage.js";
 import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
+import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
 import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
@@ -85,10 +86,10 @@ const RAIL_HEADER_HEIGHT = 56;
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
-const MARKER_LINE = /^> (↩|❗|📌|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
+const MARKER_LINE = /^> (↩|❗|📌|📋|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
 const OPTION_LINE = /^> → ([^\n]+)\n?/gm;
 const splitMarkers = (text) => {
-  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false };
+  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null };
   const lead = [];
   let body = text;
   for (let match = body.match(MARKER_LINE); match; match = body.match(MARKER_LINE)) {
@@ -96,6 +97,11 @@ const splitMarkers = (text) => {
     if (match[1] === "❗") marks.isImportant = true;
     if (match[1] === "📌") marks.pin = match[2].trim() || "Pinned";
     if (match[1] === "❓") marks.isQuestion = true;
+    if (match[1] === "📋") {
+      marks.card = match[2].trim() || "Findings";
+      marks.pin = marks.pin ?? marks.card;
+      marks.isQuestion = true;
+    }
     if (match[1] === "→" && match[2].trim()) marks.options = [...marks.options, match[2].trim()];
     if (match[1] === "⏳") marks.isProgress = true;
     if (match[1] === "✅") marks.isDone = true;
@@ -1705,7 +1711,9 @@ export default class ClaudeChat extends View {
     const { quote, body, isImportant, pin, isQuestion, options, isProgress, isDone, isAside } = splitMarkers(item.text);
     if (isProgress && this.isSuperseded(item)) return this.foldedProgress(c, item, body);
     const question = isQuestion ? this.questionState(item) : null;
-    const bubble = IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
+    const card = splitMarkers(item.text).card;
+    const bubble = card ? this.findingsCard(c, item, { title: card, body, options, question })
+      : IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
       : div().max_w(this.bubbleWidth()).px(13).py(isProgress || isAside ? 6 : 8).rounded(18)
         .rounded_tl(isFirstBubble && !quote ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
         .bg(isImportant ? c.important : isAside || isProgress ? c.canvas : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
@@ -1725,11 +1733,86 @@ export default class ClaudeChat extends View {
       .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
-      .when(Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
+      .when(!card && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
-      .when(Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
+      .when(!card && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
         (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
+  }
+
+  findingsPicks(item, findings, question) {
+    if (question?.answer) return pickedNumbers(splitReply(question.answer.text).body);
+    this.picks ??= new Map();
+    if (!this.picks.has(item.id)) this.picks.set(item.id, new Set(findings.filter((f) => f.isSuggested).map((f) => f.number)));
+    return this.picks.get(item.id);
+  }
+
+  togglePick(item, number, cx) {
+    const picks = this.picks.get(item.id);
+    if (picks.has(number)) picks.delete(number);
+    else picks.add(number);
+    cx.notify();
+  }
+
+  findingsCard(c, item, { title, body, options, question, isInSheet }) {
+    const { intro, findings } = parseFindings(body);
+    const isAnswered = Boolean(question?.isAnswered);
+    const picks = this.findingsPicks(item, findings, question);
+    const key = isInSheet ? `sheet-${item.id}` : item.id;
+    const tagColor = (tag) => ({ [TagTone.Seen]: c.green, [TagTone.Code]: c.amber, [TagTone.Plain]: c.meta })[tagTone(tag)];
+    const chip = (tag) => div().flex_none().px(6).py(1).rounded(6).text_size(10.5).font_medium()
+      .text_color(tagColor(tag)).bg(`${tagColor(tag)}1F`).child(tag);
+    const checkbox = (finding) => {
+      const isPicked = picks.has(finding.number);
+      return div().id(`pick-${key}-${finding.number}`).flex_none().size(18).rounded(5).flex().items_center().justify_center()
+        .border_1().border_color(isPicked ? c.blue : c.fieldBorder).when(isPicked, (el) => el.bg(c.blue))
+        .when(isAnswered && !isPicked, (el) => el.opacity(0.5))
+        .when(!isAnswered, (el) => el.cursor_pointer().on_click((_e, cx) => this.togglePick(item, finding.number, cx)))
+        .when(isPicked, (el) => el.child(svg("mods/claude-chat/icons/check.svg").size(12).text_color(MESSAGE_TEXT)));
+    };
+    const section = (label, text) => v_flex().gap(1)
+      .child(div().text_size(10).font_semibold().text_color(c.meta).child(label))
+      .child(TextView.markdown(`fd-${key}-${label}-${text.length}`, text).selectable(true));
+    const row = (finding) => {
+      const rowId = `${item.id}#${finding.number}`;
+      const isOpen = this.expanded.has(rowId);
+      const hasDetail = Boolean(finding.wrong || finding.fix || finding.extra.length);
+      return v_flex().w_full().border_t_1().border_color(c.hairline)
+        .child(h_flex().w_full().gap(10).items_center().px(12).py(9)
+          .child(checkbox(finding))
+          .child(h_flex().id(`row-open-${key}-${finding.number}`).flex_1().min_w(0).gap(8).items_center()
+            .when(hasDetail, (el) => el.cursor_pointer().on_click((_e, cx) => this.toggle(rowId, cx)))
+            .child(div().flex_none().w(16).text_size(12).font_medium().text_color(c.meta).child(`${finding.number}`))
+            .child(div().flex_1().min_w(0).text_size(13.5).font_medium().text_color(c.text).child(finding.title))
+            .children(finding.tags.map(chip))
+            .when(hasDetail, (el) => el.child(div().flex_none().w(14).text_size(14).text_color(c.meta).child(isOpen ? "▾" : "▸")))))
+        .when(isOpen, (el) => el.child(v_flex().gap(8).pl(56).pr(14).pb(10)
+          .when(Boolean(finding.wrong), (el) => el.child(section("WHAT'S WRONG", finding.wrong)))
+          .when(Boolean(finding.fix), (el) => el.child(section("WHAT I'D DO", finding.fix)))
+          .when(finding.extra.length > 0, (el) => el.child(TextView.markdown(`fx-${key}-${finding.number}`, finding.extra.join("\n"))))));
+    };
+    const [action = "Go ahead with these", ...others] = options;
+    const count = findings.filter((f) => picks.has(f.number)).length;
+    const submit = div().id(`card-go-${key}`).px(14).py(6).rounded(14).text_size(12.5).font_semibold()
+      .bg(count > 0 ? c.blue : c.press).text_color(count > 0 ? MESSAGE_TEXT : c.meta)
+      .when(count > 0, (el) => el.cursor_pointer().on_click((_e, cx) => this.answer(item, answerText(action, findings, picks), cx)))
+      .child(`${action} (${count})`);
+    const footer = isAnswered
+      ? div().px(14).py(9).text_size(11.5).text_color(c.meta).child(question?.answer ? `You picked ${count} of ${findings.length}` : "Answered")
+      : h_flex().flex_wrap().gap(6).px(12).py(9).items_center().child(submit)
+        .children(others.map((label, index) => div().id(`card-opt-${key}-${index}`).px(12).py(5).rounded(14).border_1().border_color(c.fieldBorder)
+          .text_size(12.5).font_medium().text_color(c.text).cursor_pointer().hover((s) => s.bg(c.press))
+          .on_click((_e, cx) => this.answer(item, label, cx)).child(label)))
+        .child(div().id(`card-own-${key}`).px(12).py(5).rounded(14).border_1().border_color(c.fieldBorder).text_size(12.5)
+          .text_color(c.text).cursor_pointer().hover((s) => s.bg(c.press)).on_click((_e, cx) => this.customAnswer(item, cx)).child("Something else…"));
+    return (isInSheet ? v_flex().w_full() : v_flex().w(this.bubbleWidth())).rounded(16).overflow_hidden()
+      .bg(c.canvas).border_1().border_color(isAnswered ? c.hairline : c.blue)
+      .child(h_flex().gap(8).items_center().px(12).pt(10).pb(intro ? 2 : 9)
+        .child(div().flex_1().text_size(14).font_semibold().text_color(c.text).child(title))
+        .child(div().text_size(11).text_color(c.meta).child(`${findings.length} items · tap one to open`)))
+      .when(Boolean(intro), (el) => el.child(div().px(12).pb(9).text_color(c.text).child(TextView.markdown(`fi-${key}`, intro).selectable(true))))
+      .children(findings.map(row))
+      .child(div().border_t_1().border_color(c.hairline).child(footer));
   }
 
   // Another agent talking to this session, e.g. a helper's report: its own color and name, never your blue.
@@ -1855,8 +1938,9 @@ export default class ClaudeChat extends View {
         .child(svg("mods/claude-chat/icons/question.svg").size(12).text_color(c.blue))
         .child(div().flex_1().text_size(10.5).font_semibold().text_color(c.blue).child("WAITING ON YOU"))
         .child(div().text_size(10.5).text_color(c.meta).child(clock(q.item.at))))
-      .child(TextView.markdown(`q-md-${q.item.id}`, q.body).selectable(true))
-      .child(this.optionButtons(c, q.item, q.options, false))
+      .when(Boolean(q.card), (el) => el.child(this.findingsCard(c, q.item, { title: q.card, body: q.body, options: q.options, question: q, isInSheet: true })))
+      .when(!q.card, (el) => el.child(TextView.markdown(`q-md-${q.item.id}`, q.body).selectable(true))
+        .child(this.optionButtons(c, q.item, q.options, false)))
       .child(h_flex().gap(4).text_size(11.5)
         .child(this.link(c, `q-done-${q.item.id}`, "Mark answered", (cx) => this.dismissQuestion(q.item.id, cx), c.meta)));
     const waiting = this.waitingQuestions();
