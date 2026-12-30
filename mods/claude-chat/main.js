@@ -139,6 +139,7 @@ const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
+const FINDINGS_CARD_WIDTH = 520;
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
 // Claude Code's own /btw panel: closing it never loses anything, so it is always safe to Esc.
@@ -1754,65 +1755,78 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
+  // Laid out like an iOS inset-grouped list: round Reminders-style ticks, two-line cells, a full-width action.
   findingsCard(c, item, { title, body, options, question, isInSheet }) {
     const { intro, findings } = parseFindings(body);
     const isAnswered = Boolean(question?.isAnswered);
     const picks = this.findingsPicks(item, findings, question);
     const key = isInSheet ? `sheet-${item.id}` : item.id;
-    const tagColor = (tag) => ({ [TagTone.Seen]: c.green, [TagTone.Code]: c.amber, [TagTone.Plain]: c.meta })[tagTone(tag)];
-    const chip = (tag) => div().flex_none().px(6).py(1).rounded(6).text_size(10.5).font_medium()
-      .text_color(tagColor(tag)).bg(`${tagColor(tag)}1F`).child(tag);
-    const checkbox = (finding) => {
+    const count = findings.filter((f) => picks.has(f.number)).length;
+    const tagColor = (tag) => ({ [TagTone.Seen]: c.green, [TagTone.Code]: c.amber, [TagTone.Plain]: c.faint })[tagTone(tag)];
+    const tagLine = (finding) => h_flex().gap(10).items_center().children(finding.tags.map((tag) => h_flex().gap(4).items_center()
+      .child(div().size(6).rounded(3).bg(tagColor(tag)))
+      .child(div().text_size(11.5).text_color(c.meta).child(tag))));
+    const tick = (finding) => {
       const isPicked = picks.has(finding.number);
-      return div().id(`pick-${key}-${finding.number}`).flex_none().size(18).rounded(5).flex().items_center().justify_center()
-        .border_1().border_color(isPicked ? c.blue : c.fieldBorder).when(isPicked, (el) => el.bg(c.blue))
-        .when(isAnswered && !isPicked, (el) => el.opacity(0.5))
+      return div().id(`pick-${key}-${finding.number}`).flex_none().mt(1).size(22).rounded(11).flex().items_center().justify_center()
+        .when(isPicked, (el) => el.bg(isAnswered ? c.meta : c.blue))
+        .when(!isPicked, (el) => el.border_2().border_color(c.fieldBorder))
         .when(!isAnswered, (el) => el.cursor_pointer().on_click((_e, cx) => this.togglePick(item, finding.number, cx)))
-        .when(isPicked, (el) => el.child(svg("mods/claude-chat/icons/check.svg").size(12).text_color(MESSAGE_TEXT)));
+        .when(isPicked, (el) => el.child(svg("mods/claude-chat/icons/check.svg").size(13).text_color(MESSAGE_TEXT)));
     };
-    const section = (label, text) => v_flex().gap(1)
-      .child(div().text_size(10).font_semibold().text_color(c.meta).child(label))
-      .child(TextView.markdown(`fd-${key}-${label}-${text.length}`, text).selectable(true));
-    const row = (finding) => {
+    const section = (label, text) => v_flex().gap(2)
+      .child(div().text_size(11.5).font_semibold().text_color(c.meta).child(label))
+      .child(div().text_size(13.5).text_color(c.text).child(TextView.markdown(`fd-${key}-${label}-${text.length}`, text).selectable(true)));
+    const row = (finding, index) => {
       const rowId = `${item.id}#${finding.number}`;
       const isOpen = this.expanded.has(rowId);
       const hasDetail = Boolean(finding.wrong || finding.fix || finding.extra.length);
-      return v_flex().w_full().border_t_1().border_color(c.hairline)
-        .child(h_flex().w_full().gap(10).items_center().px(12).py(9)
-          .child(checkbox(finding))
-          .child(h_flex().id(`row-open-${key}-${finding.number}`).flex_1().min_w(0).gap(8).items_center()
+      const preview = finding.fix || finding.wrong;
+      return v_flex().w_full()
+        .when(index > 0, (el) => el.child(div().ml(50).h(1).bg(c.hairline)))
+        .child(h_flex().w_full().gap(14).items_start().pl(14).pr(12).py(10)
+          .child(tick(finding))
+          .child(v_flex().id(`row-open-${key}-${finding.number}`).flex_1().min_w(0).gap(3)
             .when(hasDetail, (el) => el.cursor_pointer().on_click((_e, cx) => this.toggle(rowId, cx)))
-            .child(div().flex_none().w(16).text_size(12).font_medium().text_color(c.meta).child(`${finding.number}`))
-            .child(div().flex_1().min_w(0).text_size(13.5).font_medium().text_color(c.text).child(finding.title))
-            .children(finding.tags.map(chip))
-            .when(hasDetail, (el) => el.child(div().flex_none().w(14).text_size(14).text_color(c.meta).child(isOpen ? "▾" : "▸")))))
-        .when(isOpen, (el) => el.child(v_flex().gap(8).pl(56).pr(14).pb(10)
-          .when(Boolean(finding.wrong), (el) => el.child(section("WHAT'S WRONG", finding.wrong)))
-          .when(Boolean(finding.fix), (el) => el.child(section("WHAT I'D DO", finding.fix)))
-          .when(finding.extra.length > 0, (el) => el.child(TextView.markdown(`fx-${key}-${finding.number}`, finding.extra.join("\n"))))));
+            .child(h_flex().gap(8).items_center()
+              .child(div().flex_1().min_w(0).text_size(14).font_medium().text_color(isAnswered && !picks.has(finding.number) ? c.meta : c.text).child(finding.title))
+              .when(hasDetail, (el) => el.child(svg(`mods/claude-chat/icons/chevron-${isOpen ? "down" : "right"}.svg`).flex_none().size(13).text_color(c.faint))))
+            .when(!isOpen && Boolean(preview), (el) => el.child(div().min_w(0).truncate().text_size(12.5).text_color(c.meta).child(preview)))
+            .when(finding.tags.length > 0, (el) => el.child(tagLine(finding)))
+            .when(isOpen, (el) => el.child(v_flex().gap(10).pt(6)
+              .when(Boolean(finding.wrong), (el) => el.child(section("What's wrong", finding.wrong)))
+              .when(Boolean(finding.fix), (el) => el.child(section("What I'd do", finding.fix)))
+              .when(finding.extra.length > 0, (el) => el.child(div().text_size(13.5).text_color(c.text)
+                .child(TextView.markdown(`fx-${key}-${finding.number}`, finding.extra.join("\n")))))))));
     };
     const [action = "Go ahead with these", ...others] = options;
-    const count = findings.filter((f) => picks.has(f.number)).length;
-    const submit = div().id(`card-go-${key}`).px(14).py(6).rounded(14).text_size(12.5).font_semibold()
-      .bg(count > 0 ? c.blue : c.press).text_color(count > 0 ? MESSAGE_TEXT : c.meta)
-      .when(count > 0, (el) => el.cursor_pointer().on_click((_e, cx) => this.answer(item, answerText(action, findings, picks), cx)))
-      .child(`${action} (${count})`);
+    const verb = /\s+these$/i.test(action) ? action.replace(/\s+these$/i, "") : null;
+    const actionLabel = verb ? `${verb} ${count} ${count === 1 ? "Item" : "Items"}` : `${action} (${count})`;
+    const textButton = (id, label, onClick) => div().id(id).px(6).py(2).rounded(6).text_size(13).text_color(c.blue)
+      .cursor_pointer().hover((s) => s.opacity(0.7)).on_click((_e, cx) => onClick(cx)).child(label);
     const footer = isAnswered
-      ? div().px(14).py(9).text_size(11.5).text_color(c.meta).child(question?.answer ? `You picked ${count} of ${findings.length}` : "Answered")
-      : h_flex().flex_wrap().gap(6).px(12).py(9).items_center().child(submit)
-        .children(others.map((label, index) => div().id(`card-opt-${key}-${index}`).px(12).py(5).rounded(14).border_1().border_color(c.fieldBorder)
-          .text_size(12.5).font_medium().text_color(c.text).cursor_pointer().hover((s) => s.bg(c.press))
-          .on_click((_e, cx) => this.answer(item, label, cx)).child(label)))
-        .child(div().id(`card-own-${key}`).px(12).py(5).rounded(14).border_1().border_color(c.fieldBorder).text_size(12.5)
-          .text_color(c.text).cursor_pointer().hover((s) => s.bg(c.press)).on_click((_e, cx) => this.customAnswer(item, cx)).child("Something else…"));
-    return (isInSheet ? v_flex().w_full() : v_flex().w(this.bubbleWidth())).rounded(16).overflow_hidden()
-      .bg(c.canvas).border_1().border_color(isAnswered ? c.hairline : c.blue)
-      .child(h_flex().gap(8).items_center().px(12).pt(10).pb(intro ? 2 : 9)
-        .child(div().flex_1().text_size(14).font_semibold().text_color(c.text).child(title))
-        .child(div().text_size(11).text_color(c.meta).child(`${findings.length} items · tap one to open`)))
-      .when(Boolean(intro), (el) => el.child(div().px(12).pb(9).text_color(c.text).child(TextView.markdown(`fi-${key}`, intro).selectable(true))))
-      .children(findings.map(row))
-      .child(div().border_t_1().border_color(c.hairline).child(footer));
+      ? h_flex().justify_center().gap(6).items_center().py(10)
+        .child(svg("mods/claude-chat/icons/check.svg").size(12).text_color(c.green))
+        .child(div().text_size(12.5).text_color(c.meta).child(question?.answer ? `Sent · ${count} of ${findings.length} picked` : "Answered"))
+      : v_flex().gap(4).px(8).pt(8).pb(6)
+        .child(div().id(`card-go-${key}`).w_full().h(40).rounded(12).flex().items_center().justify_center()
+          .text_size(14).font_semibold().bg(count > 0 ? c.blue : c.press).text_color(count > 0 ? MESSAGE_TEXT : c.meta)
+          .when(count > 0, (el) => el.cursor_pointer().hover((s) => s.opacity(0.9))
+            .on_click((_e, cx) => this.answer(item, answerText(action, findings, picks), cx)))
+          .child(actionLabel))
+        .child(h_flex().justify_center().gap(14)
+          .children(others.map((label, index) => textButton(`card-opt-${key}-${index}`, label, (cx) => this.answer(item, label, cx))))
+          .child(textButton(`card-own-${key}`, "Something else…", (cx) => this.customAnswer(item, cx))));
+    return (isInSheet ? v_flex().w_full() : v_flex().w(Math.min(this.bubbleWidth(), FINDINGS_CARD_WIDTH))).rounded(20).overflow_hidden().bg(c.theirs)
+      .child(h_flex().gap(10).items_center().px(14).pt(12).pb(intro ? 6 : 10)
+        .child(div().flex_none().size(30).rounded(15).bg(c.blue).flex().items_center().justify_center()
+          .child(svg("mods/claude-chat/icons/list-checks.svg").size(16).text_color(MESSAGE_TEXT)))
+        .child(v_flex().min_w(0)
+          .child(div().text_size(15).font_semibold().text_color(c.text).child(title))
+          .child(div().text_size(12).text_color(c.meta).child(isAnswered ? `${findings.length} items` : `${count} of ${findings.length} selected`))))
+      .when(Boolean(intro), (el) => el.child(div().px(14).pb(10).text_size(13.5).text_color(c.text).child(TextView.markdown(`fi-${key}`, intro).selectable(true))))
+      .child(v_flex().mx(6).rounded(14).overflow_hidden().bg(c.field).children(findings.map(row)))
+      .child(footer);
   }
 
   // Another agent talking to this session, e.g. a helper's report: its own color and name, never your blue.
