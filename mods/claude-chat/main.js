@@ -677,7 +677,7 @@ export default class ClaudeChat extends View {
   }
 
   visibleItems() {
-    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed }));
+    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed, isMidTurn: p.isMidTurn }));
     const held = this.held.map((h) => ({ kind: ItemKind.User, id: h.id, text: h.text, at: h.at, isHeld: true }));
     return [...this.transcript.items, ...pending, ...held].slice(this.firstShown ?? 0);
   }
@@ -998,7 +998,7 @@ export default class ClaudeChat extends View {
       });
       return;
     }
-    if (this.agent()?.status !== "working" || USAGE_COMMAND.test(text) || BTW_COMMAND.test(text)) {
+    if (!this.shouldHold(text) || USAGE_COMMAND.test(text) || BTW_COMMAND.test(text)) {
       this.send(cx);
       return;
     }
@@ -1093,8 +1093,14 @@ export default class ClaudeChat extends View {
     });
   }
 
+  // Like typing in the terminal, a message sent mid-turn goes straight in and Claude reads it at its next step
+  // without being interrupted. Only a slash command waits for the turn to end, since it runs rather than being read.
+  shouldHold(text) {
+    return this.agent()?.status === "working" && text.trimStart().startsWith("/");
+  }
+
   sendOrHold(text, cx) {
-    if (this.agent()?.status === "working") this.hold(text, cx);
+    if (this.shouldHold(text)) this.hold(text, cx);
     else this.sendText(text, cx);
   }
 
@@ -1215,12 +1221,14 @@ export default class ClaudeChat extends View {
       this.setUsageOpen(true, cx);
       return;
     }
-    const message = { id: `pending-${Date.now()}`, text, at: new Date().toISOString() };
+    const message = { id: `pending-${Date.now()}`, text, at: new Date().toISOString(), isMidTurn: this.agent()?.status === "working" };
     this.pending.push(message);
     this.scrollToEnd();
     cx.notify();
     cx.spawn(async (cx) => {
-      if (!(await this.clearOpenScreen())) {
+      const isClear = message.isMidTurn || (await this.clearOpenScreen());
+      if (!isClear) {
+        this.logSend("not sent: something is open in the terminal", text);
         this.error = `${this.currentModel().name} is waiting on something in the terminal, so your message wasn't sent. It's back in the box.`;
         this.pending = this.pending.filter((p) => p !== message);
         this.draft.set_value(text);
@@ -1228,14 +1236,9 @@ export default class ClaudeChat extends View {
         return;
       }
       const result = await hc(["send", this.terminal, text]);
+      this.logSend(result.code === 0 ? `sent${message.isMidTurn ? " mid-turn" : ""}` : `send failed: ${(result.stderr || result.stdout).trim()}`, text);
       if (result.code === 0 && SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
-      if (result.code === 0) {
-        cx.timer.after(DELIVERY_WAIT_MS, (cx) => {
-          if (!this.pending.includes(message)) return;
-          message.isFailed = true;
-          cx.notify();
-        });
-      }
+      if (result.code === 0) this.checkDelivery(message, cx);
       if (result.code !== 0) {
         this.error = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
         this.pending = this.pending.filter((p) => p !== message);
@@ -1243,6 +1246,28 @@ export default class ClaudeChat extends View {
         cx.notify();
       }
     });
+  }
+
+  // Claude reads a message sent mid-turn only at its next step, which can be minutes away, so it isn't called lost
+  // while Claude is still working.
+  checkDelivery(message, cx) {
+    cx.timer.after(DELIVERY_WAIT_MS, (cx) => {
+      if (!this.pending.includes(message)) return;
+      if (this.agent()?.status === "working") {
+        this.checkDelivery(message, cx);
+        return;
+      }
+      message.isFailed = true;
+      this.logSend("not seen in the transcript", message.text);
+      cx.notify();
+    });
+  }
+
+  // A plain record of what happened to each message, for when one goes missing.
+  logSend(outcome, text) {
+    const line = `${new Date().toISOString()} ${this.terminal} ${outcome}: ${text.replace(/\s+/g, " ").slice(0, 120)}`;
+    exec("/bin/sh", ["-c", 'mkdir -p "$HOME/.config/herdr-app/data/claude-chat" && printf "%s\\n" "$1" >> "$HOME/.config/herdr-app/data/claude-chat/sends.log"', "sh", line])
+      .catch(() => null);
   }
 
   toggle(id, cx) {
@@ -1727,11 +1752,12 @@ export default class ClaudeChat extends View {
     return v_flex().id("conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
       .px(14).pt(8).pb(10)
       .on_scroll_wheel((_e, cx) => this.notePosition(cx))
-      .when(Boolean(this.error), (el) => el.child(div().p(10).text_color(c.meta).text_size(12.5).child(this.error)))
       .when(hidden > 0, (el) => el.child(earlier))
       .children(rows)
       .when(isTyping, (el) => el.child(this.typing(c)))
       .when(hasCard, (el) => el.child(this.liveDialogCard(c, "chat")))
+      .when(Boolean(this.error), (el) => el.child(div().mt(10).px(12).py(8).rounded(12).bg(c.amberWash)
+        .text_color(c.text).text_size(12.5).child(this.error)))
       .child(div().h(1));
   }
 
@@ -1815,7 +1841,8 @@ export default class ClaudeChat extends View {
       .when(Boolean(quote), (el) => el.child(this.replyQuote(c, quote, true)))
       .child(h_flex().items_center().gap(4).when(isSettled, (el) => el.child(this.replyButton(c, item))).child(bubble))
       .when(!item.isPending && !item.isHeld, (el) => el.child(div().pt(3).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at))))
-      .when(Boolean(item.isPending) && !item.isFailed, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
+      .when(Boolean(item.isPending) && !item.isFailed, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta)
+        .child(item.isMidTurn ? "Sent · Claude reads it at its next step" : "Sending…")))
       .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
         .child(div().pr(4).text_color(c.meta).child("Waiting until done ·"))
         .child(this.link(c, `now-${item.id}`, "Send now", (cx) => this.sendHeldNow(item.id, cx)))
