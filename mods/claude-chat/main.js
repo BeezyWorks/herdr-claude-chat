@@ -10,7 +10,7 @@ import { loadCommands, matchCommands } from "./commands.js";
 import { readUsage, levelColor } from "./usage.js";
 import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
-import { parseAsk, emptyAnswer, isAnswered, pick, answerSteps } from "./ask.js";
+import { parseRequest, isAsk, emptyAnswer, isAnswered, pick, askOutput, allowOutput, denyOutput, describeRequest, suggestionLabel } from "./ask.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
@@ -176,7 +176,6 @@ const PREVIEW_LINE_HEIGHT = 18;
 const PROGRESS_BAR_WIDTH = 44;
 const FOLD_SPRING = { response: 380, damping: 0.86 };
 const FOLD_MOTION = { duration: 220, easing: "ease-out" };
-const ASK_KEY_GAP_SECONDS = "0.15";
 const CATCH_UP_PROMPT = "Catch me up: post one status card (\"> 🧭 Status\") with where we are, what's next, and what's waiting on me. Keep each part short.";
 const EXPLAIN_PROMPT = "Explain this more simply, in plain words.";
 const PLUGIN_OPTIONS = ["Approve", "Skip"];
@@ -581,16 +580,20 @@ export default class ClaudeChat extends View {
   }
 
   // Complete lines not yet parsed. A remote session's transcript is on its machine.
+  // Returns how many lines it read.
   async readNewLines(path) {
     // A long session's transcript passes fs.readFile's 64 MB limit and hc exec's 8 MB output cap, so it comes over in
-    // pieces by byte offset, only what's new; each piece ends at a whole line.
+    // pieces by byte offset, only what's new; each piece ends at a whole line, and is parsed before the next is read so
+    // the whole file is never held at once.
     const machine = machineOf(this.terminal) || null;
-    const collected = [];
+    let count = 0;
     for (;;) {
       const { bytes, text } = await this.readChunk(machine, path);
-      if (bytes === 0) return collected;
+      if (bytes === 0) return count;
       this.bytesRead += bytes;
-      collected.push(...text.split("\n").slice(0, -1));
+      const lines = text.split("\n").slice(0, -1);
+      addLines(this.transcript, lines);
+      count += lines.length;
     }
   }
 
@@ -627,9 +630,8 @@ export default class ClaudeChat extends View {
     this.isLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const fresh = await this.readNewLines(path);
         const before = this.transcript.items.length;
-        addLines(this.transcript, fresh);
+        await this.readNewLines(path);
         if (before === 0) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
         this.settlePending();
         this.measureImages(cx);
@@ -978,10 +980,12 @@ export default class ClaudeChat extends View {
     const text = this.draft.value().trim();
     if (!text || !this.terminal) return;
     const ask = this.currentAsk();
-    if (ask?.input.questions.length === 1) {
+    const permission = this.currentPermission();
+    if (ask?.input.questions.length === 1 || permission) {
       this.draft.set_value("");
       this.hasDraft = false;
-      this.sendAsk(ask, [{ picked: [], other: text }], cx);
+      if (permission) this.answerPrompt(permission, denyOutput(text), cx);
+      else this.sendAsk(ask, [{ picked: [], other: text }], cx);
       return;
     }
     if (this.dialog) {
@@ -1013,26 +1017,59 @@ export default class ClaudeChat extends View {
     return step?.name === "AskUserQuestion" && step.output === null;
   }
 
-  currentAsk() {
-    return this.askText && this.isAskWaiting() ? parseAsk(this.askText, this.transcript) : null;
+  // The prompt the answer-from-chat hook is holding open for the chat, if any (and not already answered here).
+  currentRequest() {
+    if (!this.requestText || !this.isAskWaiting()) return null;
+    const request = parseRequest(this.requestText);
+    return request && request.id !== this.answeredRequestId ? request : null;
   }
 
-  async readAskText() {
+  currentAsk() {
+    const request = this.currentRequest();
+    return isAsk(request) ? request : null;
+  }
+
+  currentPermission() {
+    const request = this.currentRequest();
+    return request && !isAsk(request) ? request : null;
+  }
+
+  bareTerminal() {
     const machine = machineOf(this.terminal);
-    const id = machine ? this.terminal.slice(machine.length + 1) : this.terminal;
-    const result = await exec("/bin/sh", ["-c", `cat "$HOME/.config/herdr-app/data/claude-chat/${id}.ask.json" 2>/dev/null`],
-      { on: machine || null, timeout: 10000 }).catch(() => null);
+    return machine ? this.terminal.slice(machine.length + 1) : this.terminal;
+  }
+
+  async readRequestText() {
+    const result = await exec("/bin/sh", ["-c", `cat "$HOME/.config/herdr-app/data/claude-chat/${this.bareTerminal()}.request.json" 2>/dev/null`],
+      { on: machineOf(this.terminal) || null, timeout: 10000 }).catch(() => null);
     return result?.code === 0 ? result.stdout : null;
+  }
+
+  // The hook waits for a file holding the request id on its first line and its decision on the rest.
+  answerPrompt(request, output, cx) {
+    this.answeredRequestId = request.id;
+    this.closeAnsweredSheet(cx);
+    cx.notify();
+    const script = 'printf "%s\\n%s\\n" "$1" "$2" > "$HOME/.config/herdr-app/data/claude-chat/$3.answer.tmp" && mv "$HOME/.config/herdr-app/data/claude-chat/$3.answer.tmp" "$HOME/.config/herdr-app/data/claude-chat/$3.answer"';
+    cx.spawn(async (cx) => {
+      const result = await exec("/bin/sh", ["-c", script, "sh", request.id, output, this.bareTerminal()], { on: machineOf(this.terminal) || null, timeout: 10000 })
+        .catch((error) => ({ code: 1, stderr: String(error) }));
+      if (result.code !== 0) {
+        this.answeredRequestId = null;
+        this.error = `Couldn't answer: ${(result.stderr || result.stdout || "").trim()}`;
+      }
+      cx.notify();
+    });
   }
 
   watchDialog(cx) {
     if (!this.isAskWaiting()) {
-      if (this.dialog || this.askText) { this.dialog = null; this.askText = null; cx.notify(); }
+      if (this.dialog || this.requestText) { this.dialog = null; this.requestText = null; cx.notify(); }
       return;
     }
     cx.spawn(async (cx) => {
-      const [screen, askText] = await Promise.all([hc(["read", this.terminal, "--lines", "45"]), this.readAskText()]);
-      if (askText !== this.askText) this.askText = askText;
+      const [screen, requestText] = await Promise.all([hc(["read", this.terminal, "--lines", "45"]), this.readRequestText()]);
+      this.requestText = requestText;
       const dialog = readDialog(screen.stdout ?? "");
       if (dialog?.key !== this.dialog?.key) {
         this.dialog = dialog;
@@ -1336,11 +1373,7 @@ export default class ClaudeChat extends View {
           this.error = "Waiting for the helper to start…";
           return;
         }
-        const fresh = await this.readNewLines(this.path);
-        if (fresh.length > 0) {
-          addLines(this.transcript, fresh);
-          this.stickToBottom();
-        }
+        if (await this.readNewLines(this.path) > 0) this.stickToBottom();
         this.error = null;
       } catch (error) {
         this.error = `Couldn't read the helper's conversation: ${error.message ?? error}`;
@@ -1689,8 +1722,7 @@ export default class ClaudeChat extends View {
       .on_click((_e, cx) => { this.firstShown = Math.max(0, (this.firstShown ?? 0) - SHOWN_STEP); this.isPinned = false; cx.notify(); })
       .child(`Show earlier messages (${hidden})`);
     const isTyping = status === "working";
-    const ask = this.currentAsk();
-    const hasCard = Boolean(ask) || (status === "blocked" && Boolean(this.dialog));
+    const hasCard = Boolean(this.currentRequest()) || this.hasScreenDialog();
     this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (isTyping ? 1 : 0) + (hasCard ? 1 : 0) + 1;
     return v_flex().id("conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
       .px(14).pt(8).pb(10)
@@ -2370,15 +2402,48 @@ export default class ClaudeChat extends View {
     return this.questions().filter((q) => !q.isAnswered).reverse();
   }
 
+  // The hook's request is the prompt when there is one; reading the dialog off the screen is the fallback for a
+  // session without the hook.
+  hasScreenDialog() {
+    return this.agent()?.status === "blocked" && Boolean(this.dialog) && !parseRequest(this.requestText ?? "");
+  }
+
   liveDialogCard(c, place) {
     const ask = this.currentAsk();
     if (ask) return this.askCard(c, ask, place);
-    return this.agent()?.status === "blocked" && this.dialog ? this.dialogCard(c, place) : null;
+    const permission = this.currentPermission();
+    if (permission) return this.permissionCard(c, permission, place);
+    return this.hasScreenDialog() ? this.dialogCard(c, place) : null;
   }
 
   waitingCount() {
-    const hasLive = Boolean(this.currentAsk()) || (this.agent()?.status === "blocked" && Boolean(this.dialog));
+    const hasLive = Boolean(this.currentRequest()) || this.hasScreenDialog();
     return this.waitingQuestions().length + (hasLive ? 1 : 0);
+  }
+
+  permissionCard(c, request, place) {
+    const mono = settings().font_family ?? "Geist Mono";
+    const { title, code, note } = describeRequest(request);
+    const always = suggestionLabel(request.suggestions);
+    const choices = [
+      { key: "allow", label: "Allow", detail: "Just this once", isPrimary: true, output: () => allowOutput(request, null) },
+      ...(always ? [{ key: "always", label: "Always allow", detail: always, output: () => allowOutput(request, request.suggestions) }] : []),
+      { key: "deny", label: "Deny", detail: "", output: () => denyOutput("") },
+    ];
+    const choice = (o, index) => v_flex().id(`${place}-perm-${o.key}`).w_full().gap(1).px(14).py(9)
+      .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
+      .cursor_pointer().hover((s) => s.bg(c.press))
+      .on_click((_e, cx) => this.answerPrompt(request, o.output(), cx))
+      .child(div().text_size(13.5).font_medium().text_color(o.isPrimary ? c.blue : o.key === "deny" ? c.red : c.text).child(o.label))
+      .when(Boolean(o.detail), (el) => el.child(div().text_size(12).text_color(c.meta).child(o.detail)));
+    return v_flex().w_full().items_start().pt(12)
+      .child(this.cardShell(c, { icon: "mods/claude-chat/icons/question.svg", tint: c.amber, title, subtitle: "Claude needs your OK" })
+        .child(v_flex().px(10).pb(12).gap(10)
+          .when(Boolean(note), (el) => el.child(div().px(4).text_size(12.5).text_color(c.meta).child(note)))
+          .when(Boolean(code), (el) => el.child(div().w_full().px(10).py(8).rounded(10).bg(c.code)
+            .text_size(11.5).font_family(mono).text_color(c.text).child(code)))
+          .child(v_flex().w_full().rounded(14).overflow_hidden().bg(c.canvas).children(choices.map(choice)))
+          .child(div().px(4).text_size(11.5).text_color(c.meta).child("Or type below to say no and tell Claude why."))));
   }
 
   dismissQuestion(id, cx) {
@@ -2542,25 +2607,7 @@ export default class ClaudeChat extends View {
   }
 
   sendAsk(step, answers, cx) {
-    if (this.isAskSending) return;
-    this.isAskSending = true;
-    this.closeAnsweredSheet(cx);
-    cx.notify();
-    const steps = answerSteps(step.input.questions, answers);
-    cx.spawn(async (cx) => {
-      for (const action of steps) {
-        const args = action.text !== undefined ? ["send", "--force", this.terminal, action.text] : ["keys", this.terminal, ...action.keys];
-        if (action.keys?.length === 0) continue;
-        const result = await hc(args);
-        if (result.code !== 0) {
-          this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
-          this.isAskSending = false;
-          break;
-        }
-        await exec("sleep", [ASK_KEY_GAP_SECONDS]).catch(() => null);
-      }
-      cx.notify();
-    });
+    this.answerPrompt(step, askOutput(step.input.questions, answers), cx);
   }
 
   askCard(c, step, place) {
@@ -2648,7 +2695,7 @@ export default class ClaudeChat extends View {
   }
 
   footer(c, status) {
-    const isBlocked = status === "blocked" && !this.dialog && !this.currentAsk();
+    const isBlocked = status === "blocked" && !this.dialog && !this.currentRequest();
     const name = this.currentModel().name;
     const canSend = Boolean(this.hasDraft);
     const suggestions = this.suggestions ?? [];

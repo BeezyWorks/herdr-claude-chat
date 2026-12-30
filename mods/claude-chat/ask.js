@@ -1,19 +1,20 @@
-// Claude Code's question dialog (the AskUserQuestion tool), answered from the chat. The capture-ask.sh hook saves
-// the question as it's asked (the transcript gets it only once it's answered); the answer goes back as the keys a
-// person would press. Each question lists its options, then "Type something else"; a multi-select question
-// toggles with space and ends with a Next (or Submit) row. With several questions, a final tab confirms them all.
+// Claude Code's prompts, answered from the chat. The answer-from-chat.sh hook (PermissionRequest) saves each prompt
+// as it's raised and waits for the chat's answer: a permission decision, or for the AskUserQuestion tool, its answers.
 
-export function parseAsk(text, transcript) {
+export const ASK_TOOL = "AskUserQuestion";
+
+export function parseRequest(text) {
   try {
     const saved = JSON.parse(text);
-    const questions = saved?.tool_input?.questions;
-    if (!Array.isArray(questions) || questions.length === 0) return null;
-    if (transcript.stepsById.get(saved.tool_use_id)?.output != null) return null;
-    return { id: saved.tool_use_id ?? JSON.stringify(questions), input: { questions } };
+    const request = saved?.request;
+    if (!saved?.id || !request?.tool_name) return null;
+    return { id: saved.id, toolName: request.tool_name, input: request.tool_input ?? {}, suggestions: request.permission_suggestions ?? [] };
   } catch {
     return null;
   }
 }
+
+export const isAsk = (request) => request?.toolName === ASK_TOOL && Array.isArray(request.input.questions) && request.input.questions.length > 0;
 
 export const emptyAnswer = () => ({ picked: [], other: "" });
 
@@ -26,26 +27,44 @@ export function pick(question, answer, optionIndex) {
   return { ...answer, picked: picked.sort((a, b) => a - b) };
 }
 
-const down = (count) => Array(Math.max(0, count)).fill("down");
+const decision = (body) => JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: body } });
 
-// Steps for one question, starting with the cursor on its first option. A typed answer is a paste plus Enter.
-function questionSteps(question, answer) {
-  const otherRow = question.options.length;
-  const other = answer.other.trim();
-  if (!question.multiSelect) {
-    return other ? [{ keys: down(otherRow) }, { text: other }] : [{ keys: [...down(answer.picked[0] ?? 0), "enter"] }];
-  }
-  const steps = [];
-  let cursor = 0;
-  for (const index of answer.picked) {
-    steps.push({ keys: [...down(index - cursor), "space"] });
-    cursor = index;
-  }
-  if (other) return [...steps, { keys: down(otherRow - cursor) }, { text: other }, { keys: ["enter"] }];
-  return [...steps, { keys: [...down(otherRow + 1 - cursor), "enter"] }];
+// Claude Code reads a multi-select answer as its labels joined by ", ", the same as its own dialog sends.
+export function askOutput(questions, answers) {
+  const answerFor = (question, answer) => [...answer.picked.map((i) => question.options[i]?.label), answer.other.trim()].filter(Boolean).join(", ");
+  const byQuestion = Object.fromEntries(questions.map((q, i) => [q.question, answerFor(q, answers[i] ?? emptyAnswer())]));
+  return decision({ behavior: "allow", updatedInput: { questions, answers: byQuestion } });
 }
 
-export function answerSteps(questions, answers) {
-  const steps = questions.flatMap((question, index) => questionSteps(question, answers[index] ?? emptyAnswer()));
-  return questions.length > 1 ? [...steps, { keys: ["enter"] }] : steps;
+export const allowOutput = (request, suggestions) => decision({ behavior: "allow",
+  ...(request.toolName === "ExitPlanMode" ? { updatedInput: request.input } : {}),
+  ...(suggestions?.length ? { updatedPermissions: suggestions } : {}) });
+
+export const denyOutput = (message) => decision({ behavior: "deny", message: message || "The user said no." });
+
+const baseName = (path) => String(path ?? "").split("/").pop();
+
+export function describeRequest(request) {
+  const input = request.input;
+  switch (request.toolName) {
+    case "Bash": return { title: "Run a command", code: input.command ?? "", note: input.description ?? "" };
+    case "Edit": case "MultiEdit": return { title: `Edit ${baseName(input.file_path)}`, code: "", note: input.file_path ?? "" };
+    case "Write": return { title: `Write ${baseName(input.file_path)}`, code: "", note: input.file_path ?? "" };
+    case "Read": return { title: `Read ${baseName(input.file_path)}`, code: "", note: input.file_path ?? "" };
+    case "NotebookEdit": return { title: `Edit ${baseName(input.notebook_path)}`, code: "", note: input.notebook_path ?? "" };
+    case "WebFetch": return { title: "Open a web page", code: "", note: input.url ?? "" };
+    case "WebSearch": return { title: "Search the web", code: "", note: input.query ?? "" };
+    case "ExitPlanMode": return { title: "Approve the plan", code: input.plan ?? "", note: "" };
+    default: return { title: `Use ${request.toolName}`, code: JSON.stringify(input, null, 2).slice(0, 800), note: "" };
+  }
+}
+
+export function suggestionLabel(suggestions) {
+  const parts = suggestions.flatMap((s) => {
+    if (s.type === "addRules") return (s.rules ?? []).map((r) => (r.ruleContent ? `${r.toolName}(${r.ruleContent})` : r.toolName));
+    if (s.type === "addDirectories") return (s.directories ?? []).map((d) => `files in ${d}`);
+    if (s.type === "setMode") return [`switch to ${s.mode} mode`];
+    return [];
+  });
+  return parts.join(", ");
 }

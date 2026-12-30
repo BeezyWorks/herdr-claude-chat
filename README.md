@@ -31,9 +31,10 @@ The first time you use the mic, macOS asks to let Herdr use the microphone. The 
 ## What install.sh changes
 
 - It copies `mods/*` into `~/.config/herdr-app/mods` and copies `themes/*` into `~/.config/herdr-app/themes`.
-- It adds three hooks to `~/.claude/settings.json`, which it backs up first:
+- It adds four hooks to `~/.claude/settings.json`, which it backs up first:
   - `label-transcript.sh` tells the panel where the transcript is, and while the chat is open it asks Claude to write in chat style.
   - `open-chat.sh` opens new sessions in the chat.
+  - `answer-from-chat.sh` (PermissionRequest) lets the chat answer permission prompts and Claude's questions. While a chat is open, it hands the prompt to the chat and waits for your answer there. The terminal's own prompt stays up meanwhile, and whichever you answer first wins. With no chat open it does nothing.
   - `usage-capture.sh` is the status line. It saves the usage numbers for the rings. If you already have a status line, it's left alone.
 
 To remove everything, delete those hook entries and the `claude-chat*` folders in `~/.config/herdr-app/mods`.
