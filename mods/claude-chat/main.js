@@ -54,6 +54,17 @@ const SUGGESTION_ROWS = 8;
 const PICKER_CONTEXT = "ClaudeChatPicker";
 const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
 const COPIED_MS = 1500;
+// A reply starts with this line, then the message: "> ↩ <the start of the message it answers>".
+const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
+const REPLY_SNIPPET_CHARS = 70;
+const splitReply = (text) => {
+  const match = text.match(REPLY_LINE);
+  return match ? { quote: match[1].trim(), body: text.slice(match[0].length) } : { quote: null, body: text };
+};
+const snippetOf = (text) => {
+  const plain = splitReply(text).body.replace(/[`*_#>\[\]]/g, "").replace(/\s+/g, " ").trim();
+  return plain.length > REPLY_SNIPPET_CHARS ? `${plain.slice(0, REPLY_SNIPPET_CHARS).trim()}…` : plain;
+};
 const HEADER_HEIGHT = 48;
 const SHEET_SHARE = 0.62;
 const SHEET_MS = 240;
@@ -658,6 +669,10 @@ export default class ClaudeChat extends View {
   }
 
   submit(cx) {
+    if (this.replyTo && this.draft.value().trim()) {
+      this.draft.set_value(`> ↩ ${this.replyTo.snippet}\n${this.draft.value().trim()}`);
+      this.replyTo = null;
+    }
     const text = this.draft.value().trim();
     if (!text || !this.terminal) return;
     if (this.dialog) {
@@ -1049,12 +1064,16 @@ export default class ClaudeChat extends View {
 
   mine(c, item, previous) {
     const stamp = this.stamp(c, item, previous);
-    return v_flex().w_full().items_end().pt(stamp ? 0 : 10)
+    const { quote, body } = splitReply(item.text);
+    const isSettled = !item.isPending && !item.isHeld;
+    const bubble = v_flex().max_w(this.bubbleWidth()).px(13).py(8).rounded(18).rounded_br(item.isPending ? 18 : 6)
+      .bg(item.isHeld ? c.field : c.blue).text_color(item.isHeld ? c.text : MESSAGE_TEXT)
+      .border_1().border_color(item.isHeld ? c.blueRing : c.blue).opacity(item.isPending ? 0.7 : 1)
+      .children(body.split("\n").map((line) => div().child(line || " ")));
+    return this.trackHover(v_flex().id(`row-${item.id}`).w_full().items_end().pt(stamp ? 0 : 10), item)
       .when(Boolean(stamp), (el) => el.child(stamp))
-      .child(v_flex().max_w(this.bubbleWidth()).px(13).py(8).rounded(18).rounded_br(item.isPending ? 18 : 6)
-        .bg(item.isHeld ? c.field : c.blue).text_color(item.isHeld ? c.text : MESSAGE_TEXT)
-        .border_1().border_color(item.isHeld ? c.blueRing : c.blue).opacity(item.isPending ? 0.7 : 1)
-        .children(item.text.split("\n").map((line) => div().child(line || " "))))
+      .when(Boolean(quote), (el) => el.child(this.replyQuote(c, quote, true)))
+      .child(h_flex().items_center().gap(4).when(isSettled, (el) => el.child(this.replyButton(c, item))).child(bubble))
       .when(!item.isPending && !item.isHeld, (el) => el.child(div().pt(3).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at))))
       .when(Boolean(item.isPending) && !item.isFailed, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
       .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
@@ -1131,6 +1150,31 @@ export default class ClaudeChat extends View {
       .child(image(size.shown).w(width).h((width * size.height) / size.width));
   }
 
+  replyQuote(c, quote, isMine) {
+    return h_flex().max_w(this.bubbleWidth()).gap(6).pb(3).px(isMine ? 4 : 12).items_center()
+      .child(svg("mods/claude-chat/icons/reply.svg").size(11).text_color(c.faint))
+      .child(div().min_w(0).truncate().text_size(11.5).text_color(c.meta).child(quote));
+  }
+
+  replyButton(c, item) {
+    const isShown = this.hoveredId === item.id;
+    return div().id(`reply-${item.id}`).flex_none().w(24).h(24).rounded(12).flex().items_center().justify_center()
+      .cursor_pointer().opacity(isShown ? 1 : 0).hover((s) => s.bg(c.press)).tooltip("Reply to this")
+      .on_click((_e, cx) => {
+        this.replyTo = { id: item.id, snippet: snippetOf(item.text), who: item.kind === ItemKind.User ? "your message" : this.currentModel().name };
+        this.draft.focus();
+        cx.notify();
+      })
+      .child(svg("mods/claude-chat/icons/reply.svg").size(13).text_color(c.meta));
+  }
+
+  trackHover(el, item) {
+    return el.on_hover((isHovered, cx) => {
+      const next = isHovered ? item.id : this.hoveredId === item.id ? null : this.hoveredId;
+      if (next !== this.hoveredId) { this.hoveredId = next; cx.notify(); }
+    });
+  }
+
   copyButton(c, item) {
     const isCopied = this.copiedId === item.id;
     const code = [...item.text.matchAll(CODE_FENCE)].map((m) => m[1].replace(/\n$/, "")).join("\n\n");
@@ -1152,13 +1196,16 @@ export default class ClaudeChat extends View {
     const isFirstBubble = previous?.kind !== ItemKind.Bubble;
     const isLastBubble = next?.kind !== ItemKind.Bubble;
     const model = modelOf(item.model);
-    return v_flex().w_full().items_start().pt(isFirstBubble ? (startsRun ? 12 : 6) : 2)
+    const { quote, body } = splitReply(item.text);
+    const bubble = IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
+      : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
+        .rounded_tl(isFirstBubble && !quote ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
+        .bg(c.theirs).text_color(c.text)
+        .child(TextView.markdown(`md-${item.id}`, body).selectable(true));
+    return this.trackHover(v_flex().id(`row-${item.id}`).w_full().items_start().pt(isFirstBubble ? (startsRun ? 12 : 6) : (quote ? 8 : 2)), item)
       .when(startsRun, (el) => el.child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name)))
-      .child(IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
-        : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
-          .rounded_tl(isFirstBubble ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
-          .bg(c.theirs).text_color(c.text)
-          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true)))
+      .when(Boolean(quote), (el) => el.child(this.replyQuote(c, quote, false)))
+      .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
 
@@ -1299,6 +1346,14 @@ export default class ClaudeChat extends View {
         .child(div().flex_1().child(`${name} needs an answer in the terminal`))
         .child(div().font_medium().text_color(c.blue).child("Open"))))
       .when(suggestions.length > 0, (el) => el.child(suggestionList))
+      .when(Boolean(this.replyTo), (el) => el.child(h_flex().id("replying").gap(8).px(12).py(6).rounded(14).items_center()
+        .bg(c.field).border_1().border_color(c.hairline)
+        .child(svg("mods/claude-chat/icons/reply.svg").size(13).text_color(c.blue))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().text_size(11).font_medium().text_color(c.blue).child(`Replying to ${this.replyTo?.who ?? ""}`))
+          .child(div().truncate().text_size(12).text_color(c.meta).child(this.replyTo?.snippet ?? "")))
+        .child(div().id("reply-cancel").w(20).h(20).rounded(10).flex().items_center().justify_center().bg(c.press)
+          .text_size(10).text_color(c.meta).cursor_pointer().on_click((_e, cx) => { this.replyTo = null; cx.notify(); }).child("✕"))))
       .when(Boolean(voiceStrip), (el) => el.child(voiceStrip))
       .child(h_flex().items_end().gap(8).child(plusButton).child(field).child(isWorking && !canSend ? stopButton : sendButton));
   }
