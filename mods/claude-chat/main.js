@@ -11,6 +11,7 @@ import { readUsage, levelColor } from "./usage.js";
 import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
+import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 import { findHelperFile } from "./helpers.js";
@@ -131,6 +132,7 @@ const SHEETS_KEY = "claude-chat.sheets";
 const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
+const QUEUE_POLL_MS = 2000;
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
 // Claude Code's own /btw panel: closing it never loses anything, so it is always safe to Esc.
@@ -253,6 +255,8 @@ export default class ClaudeChat extends View {
       this.focusDraftWhenPaneFocused();
       if (this.voice?.state === "recording") cx.notify();
     });
+    this.pollQueue(cx);
+    cx.timer.every(QUEUE_POLL_MS, (cx) => this.pollQueue(cx));
     cx.timer.every(HELD_CHECK_MS, (cx) => { this.releaseHeld(cx); this.watchDialog(cx); if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
     this.draft.focus();
   }
@@ -587,9 +591,7 @@ export default class ClaudeChat extends View {
   runCommand(text, cx) {
     this.setUsageOpen(false, cx);
     if (this.agent()?.status === "working") {
-      this.held.push({ id: `held-${Date.now()}`, text, at: new Date().toISOString() });
-      this.scrollToEnd();
-      cx.notify();
+      this.hold(text, cx);
       return;
     }
     this.sendText(text, cx);
@@ -840,9 +842,7 @@ export default class ClaudeChat extends View {
     this.draft.set_value("");
     this.hasDraft = false;
     this.suggestions = [];
-    this.held.push({ id: `held-${Date.now()}`, text, at: new Date().toISOString() });
-    this.scrollToEnd();
-    cx.notify();
+    this.hold(text, cx);
   }
 
   watchDialog(cx) {
@@ -874,34 +874,72 @@ export default class ClaudeChat extends View {
     });
   }
 
+  hold(text, cx) {
+    const entry = newQueueEntry(text);
+    this.held = [...this.held, entry];
+    this.scrollToEnd();
+    cx.notify();
+    this.queueCall(cx, QueueOp.Add, JSON.stringify(entry)).then((result) => {
+      if (result) return;
+      this.held = this.held.filter((h) => h.id !== entry.id);
+      this.draft.set_value(text);
+      this.hasDraft = true;
+      cx.notify();
+    });
+  }
+
+  // Every chat on every Mac polls the same queue file; the file's lock makes sure only one of them gets each message.
+  async queueCall(cx, op, arg) {
+    const terminal = this.terminal;
+    try {
+      const result = await queueOp(terminal, op, arg);
+      if (terminal === this.terminal) this.held = result.queue;
+      cx.notify();
+      return result;
+    } catch (error) {
+      this.error = `Couldn't reach the message queue: ${error.message ?? error}`;
+      cx.notify();
+      return null;
+    }
+  }
+
+  pollQueue(cx) {
+    if (!this.terminal || this.isQueuePolling) return;
+    this.isQueuePolling = true;
+    this.queueCall(cx, QueueOp.List).finally(() => { this.isQueuePolling = false; });
+  }
+
   releaseHeld(cx) {
-    if (this.held.length === 0 || this.agent()?.status === "working") return;
-    const [next, ...rest] = this.held;
-    this.held = rest;
-    this.sendText(next.text, cx);
+    if (this.held.length === 0 || this.isReleasing || this.agent()?.status === "working") return;
+    this.isReleasing = true;
+    this.queueCall(cx, QueueOp.Next)
+      .then((result) => { if (result?.taken) this.sendText(result.taken.text, cx); })
+      .finally(() => { this.isReleasing = false; });
+  }
+
+  takeHeld(id, cx) {
+    return this.queueCall(cx, QueueOp.Take, id).then((result) => result?.taken ?? null);
   }
 
   sendHeldNow(id, cx) {
-    const message = this.held.find((h) => h.id === id);
-    if (!message) return;
-    this.held = this.held.filter((h) => h !== message);
-    this.sendText(message.text, cx);
+    this.takeHeld(id, cx).then((message) => { if (message) this.sendText(message.text, cx); });
   }
 
   editHeld(id, cx) {
-    const message = this.held.find((h) => h.id === id);
-    if (!message) return;
-    this.held = this.held.filter((h) => h !== message);
-    const current = this.draft.value().trim();
-    this.draft.set_value(current ? `${message.text}\n${current}` : message.text);
-    this.hasDraft = true;
-    this.draft.focus();
-    cx.notify();
+    this.takeHeld(id, cx).then((message) => {
+      if (!message) return;
+      const current = this.draft.value().trim();
+      this.draft.set_value(current ? `${message.text}\n${current}` : message.text);
+      this.hasDraft = true;
+      this.draft.focus();
+      cx.notify();
+    });
   }
 
   deleteHeld(id, cx) {
     this.held = this.held.filter((h) => h.id !== id);
     cx.notify();
+    this.takeHeld(id, cx);
   }
 
   interrupt(cx) {
