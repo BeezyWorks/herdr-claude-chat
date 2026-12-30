@@ -75,8 +75,8 @@ const PR_STATE_COLORS = {
 const CHUNK_BYTES = 6000000;
 // Another Mac's transcript comes over a link that can be slow (tens of KB/s over the tailnet), so it comes in smaller
 // pieces with more time each, and a first look reads only its tail.
-const REMOTE_CHUNK_BYTES = 1500000;
-const REMOTE_TAIL_BYTES = 4000000;
+const REMOTE_CHUNK_BYTES = 500000;
+const REMOTE_TAIL_BYTES = 1500000;
 const CHUNK_TIMEOUT_MS = 30000;
 const REMOTE_CHUNK_TIMEOUT_MS = 60000;
 // Prints how many bytes it read, then the text up to the last whole line from that offset (growing past a line longer
