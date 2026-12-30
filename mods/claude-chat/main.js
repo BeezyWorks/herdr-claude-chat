@@ -73,10 +73,23 @@ const PR_STATE_COLORS = {
   [PrState.Approved]: "#34C759", [PrState.ChangesRequested]: "#FF9F0A", [PrState.InReview]: "#0A84FF",
 };
 const CHUNK_BYTES = 6000000;
-// Prints how many bytes it read, then the text up to the last whole line from that offset; grows past a line longer than the size.
-const CHUNK_SCRIPT = 'open(F, "<:raw", $ARGV[0]) or die "$!\\n"; seek(F, $ARGV[1], 0); my $b = ""; my $n;'
-  + ' do { $n = read(F, my $more, $ARGV[2]); $b .= $more; } while ($n && rindex($b, "\\n") < 0);'
-  + ' my $i = rindex($b, "\\n"); my $out = $i < 0 ? "" : substr($b, 0, $i + 1); print length($out), "\\n", $out;';
+// Another Mac's transcript comes over a link that can be slow (tens of KB/s over the tailnet), so it comes in smaller
+// pieces with more time each, and a first look reads only its tail.
+const REMOTE_CHUNK_BYTES = 1500000;
+const REMOTE_TAIL_BYTES = 4000000;
+const CHUNK_TIMEOUT_MS = 30000;
+const REMOTE_CHUNK_TIMEOUT_MS = 60000;
+// Prints how many bytes it read, then the text up to the last whole line from that offset (growing past a line longer
+// than the size), minus what the chat never shows: Claude Code's copies of each API request, and pasted pictures,
+// which are most of a transcript's bytes. With a fourth argument it first drops the partial line it started inside.
+const CHUNK_SCRIPT = String.raw`open(F, "<:raw", $ARGV[0]) or die "$!\n"; seek(F, $ARGV[1], 0); my $b = ""; my $n;
+do { $n = read(F, my $more, $ARGV[2]); $b .= $more; } while ($n && rindex($b, "\n") < 0);
+my $i = rindex($b, "\n"); my $out = $i < 0 ? "" : substr($b, 0, $i + 1); my $used = length($out);
+if ($ARGV[3]) { my $j = index($out, "\n"); $out = substr($out, $j + 1); }
+$out = join("", grep { index($_, "\"type\":\"api-request") < 0 } split(/^/m, $out));
+$out =~ s/"data":"[A-Za-z0-9+\/=]{1000,}"/"data":""/g;
+print $used, "\n", $out;`;
+const SIZE_SCRIPT = 'print -s $ARGV[0]';
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
@@ -610,7 +623,9 @@ export default class ClaudeChat extends View {
     const machine = machineOf(this.terminal) || null;
     let count = 0;
     for (;;) {
-      const { bytes, text } = await this.readChunk(machine, path);
+      const isSkippingPartial = Boolean(this.isSkippingPartialLine);
+      this.isSkippingPartialLine = false;
+      const { bytes, text } = await this.readChunk(machine, path, isSkippingPartial);
       if (bytes === 0) return count;
       this.bytesRead += bytes;
       const lines = text.split("\n").slice(0, -1);
@@ -619,8 +634,18 @@ export default class ClaudeChat extends View {
     }
   }
 
-  async readChunk(machine, path) {
-    const result = await exec("perl", ["-e", CHUNK_SCRIPT, path, String(this.bytesRead), String(CHUNK_BYTES)], { on: machine, timeout: 30000 });
+  async startAtTail(path) {
+    const result = await exec("perl", ["-e", SIZE_SCRIPT, path], { on: machineOf(this.terminal), timeout: REMOTE_CHUNK_TIMEOUT_MS });
+    const size = Number(result.stdout);
+    if (result.code !== 0 || !(size > REMOTE_TAIL_BYTES)) return;
+    this.bytesRead = size - REMOTE_TAIL_BYTES;
+    this.isSkippingPartialLine = true;
+  }
+
+  async readChunk(machine, path, isSkippingPartial) {
+    const size = machine ? REMOTE_CHUNK_BYTES : CHUNK_BYTES;
+    const args = ["-e", CHUNK_SCRIPT, path, String(this.bytesRead), String(size), ...(isSkippingPartial ? ["skip"] : [])];
+    const result = await exec("perl", args, { on: machine, timeout: machine ? REMOTE_CHUNK_TIMEOUT_MS : CHUNK_TIMEOUT_MS });
     if (result.code !== 0) throw new Error(result.stderr.trim() || `reading the transcript exited ${result.code}`);
     const newline = result.stdout.indexOf("\n");
     return { bytes: Number(result.stdout.slice(0, newline)), text: result.stdout.slice(newline + 1) };
@@ -655,6 +680,7 @@ export default class ClaudeChat extends View {
         // A first load builds the transcript out of sight: drawing it half-read would draw every message so far.
         const isFirstLoad = this.transcript.items.length === 0;
         const target = isFirstLoad ? emptyTranscript() : this.transcript;
+        if (isFirstLoad && machineOf(this.terminal)) await this.startAtTail(path);
         await this.readNewLines(path, target);
         if (this.path !== path) return;
         this.transcript = target;
