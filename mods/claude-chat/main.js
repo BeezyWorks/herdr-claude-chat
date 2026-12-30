@@ -58,6 +58,8 @@ const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
+// Claude Code's own /btw panel: closing it never loses anything, so it is always safe to Esc.
+const SIDE_PANEL_HINT = /x to clear history · esc to close|c to copy · f to fork/;
 const PROMPT_BOX = /─{8,}\s*\n\s*❯[^\n]*\n\s*─{8,}/;
 const USAGE_COMMAND = /^\/usage\s*$/;
 const BTW_COMMAND = /^\/btw(?:\s+([\s\S]*))?$/;
@@ -349,8 +351,9 @@ export default class ClaudeChat extends View {
   }
 
   settlePending() {
-    const sent = new Set(this.transcript.items.filter((i) => i.kind === ItemKind.User).map((i) => i.text.trim()));
-    this.pending = this.pending.filter((p) => !sent.has(p.text));
+    const normal = (text) => text.replace(/\s+/g, " ").trim();
+    const sent = new Set(this.transcript.items.filter((i) => i.kind === ItemKind.User).map((i) => normal(i.text)));
+    this.pending = this.pending.filter((p) => !sent.has(normal(p.text)));
   }
 
   // The conversation's last child is an empty marker, so revealing it shows the true bottom: the typing dots,
@@ -523,7 +526,8 @@ export default class ClaudeChat extends View {
 
   async clearOpenScreen() {
     if (await this.isPromptBoxShowing()) return true;
-    if (this.agent()?.status === "blocked") return false;
+    const screen = (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
+    if (this.agent()?.status === "blocked" && !SIDE_PANEL_HINT.test(screen)) return false;
     await hc(["keys", this.terminal, "esc"]);
     await exec("sleep", ["0.4"]);
     return this.isPromptBoxShowing();

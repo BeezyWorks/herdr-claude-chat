@@ -83,6 +83,14 @@ export default class SideQuestion extends View {
     });
   }
 
+  // Leaves the terminal at its prompt, so the chat can keep sending.
+  async close() {
+    const terminal = props()?.terminal;
+    if (!terminal) return;
+    const screen = await hc(["read", terminal, "--lines", "12"]);
+    if (PANEL_HINT.test(screen.stdout ?? "")) await hc(["keys", terminal, "esc"]);
+  }
+
   finish(message, cx) {
     this.messages.push(message);
     this.isWaiting = false;

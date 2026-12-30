@@ -2,7 +2,8 @@
 
 const MAX_OUTPUT_CHARS = 8000;
 const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
-const PASTED = /<pasted_content[^>]*>[\s\S]*?<\/pasted_content[^>]*>/g;
+// Claude Code records a long or multi-line message sent from the chat as pasted content; show what was typed.
+const PASTED = /<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g;
 
 export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: "note" };
 
@@ -54,7 +55,7 @@ function addUser(transcript, entry) {
 const tag = (text, name) => text.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]?.trim();
 
 function userText(raw) {
-  const text = raw.replace(REMINDER, "").replace(PASTED, "_[pasted text]_").trim();
+  const text = raw.replace(REMINDER, "").replace(PASTED, (_m, inner) => inner.trim()).trim();
   if (!text) return null;
   const command = tag(text, "command-name");
   if (command) return { text: [command, tag(text, "command-args")].filter(Boolean).join(" ") };
