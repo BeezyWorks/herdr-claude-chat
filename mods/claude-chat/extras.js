@@ -30,7 +30,8 @@ export function parsePluginMessage(text) {
   return match ? { plugin: match[1], body: match[2].trim() } : null;
 }
 
-const PASTE_BLOCK = /<pasted_content[^>]*>([\s\S]*?)(?:<\/pasted_content>|$)/g;
+const PASTE_BLOCK = /<pasted_content[^>]*>([\s\S]*?)(?:<\/pasted_content[^>]*>|$)/g;
+export const PASTE_TAG = /<\/?pasted_content[^>]*>/g;
 const PRONOUNS = new Set(["he", "she", "they", "his", "her", "their", "it", "i", "you", "we", "this", "that", "the"]);
 const SPEAKER = /\b([a-z]+)'s (?:response|reply|message|answer)|\bfrom ([a-z]+)\b|\b([a-z]+) (?:says|said|wants|wrote|replied|asks|asked)\b/gi;
 

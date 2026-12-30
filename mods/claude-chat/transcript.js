@@ -4,8 +4,10 @@ const MAX_OUTPUT_CHARS = 8000;
 // Claude Code's auto-mode check asking for the same call again: the call is retried, so nothing went wrong.
 const HARNESS_RETRY = /^This is not a judgement against/;
 const REMINDER = /<system-reminder[^>]*>[\s\S]*?<\/system-reminder[^>]*>/g;
-// Claude Code records a long or multi-line message sent from the chat as pasted content; show what was typed.
+// Claude Code records a long or multi-line message sent from the chat as one pasted block; show that as typed.
+// With your own words around it, it is a real paste, and stays marked for the chat to show as a quote.
 const PASTED = /<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g;
+const unwrapTyped = (text) => (text.replace(PASTED, "").trim() ? text : text.replace(PASTED, (_m, inner) => inner.trim()));
 
 export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: "note", Agent: "agent" };
 
@@ -95,7 +97,7 @@ function addAgentMessage(transcript, raw, entry) {
 const tag = (text, name) => text.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]?.trim();
 
 function userText(raw) {
-  const text = raw.replace(REMINDER, "").replace(PASTED, (_m, inner) => inner.trim()).trim();
+  const text = unwrapTyped(raw.replace(REMINDER, "")).trim();
   if (!text) return null;
   const command = tag(text, "command-name");
   if (command) return { text: [command, tag(text, "command-args")].filter(Boolean).join(" ") };

@@ -12,7 +12,7 @@ import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
-import { parseStatus, parsePluginMessage, splitPastes, linkTickets, collectTickets } from "./extras.js";
+import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
 import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
@@ -154,7 +154,7 @@ const sameSnippet = (a, b) => {
 };
 const questionsDoneKey = (terminal) => `claude-chat.questions-done.${terminal}`;
 const snippetOf = (text) => {
-  const plain = splitReply(text).body.replace(/[`*_#>\[\]]/g, "").replace(/\s+/g, " ").trim();
+  const plain = splitReply(text).body.replace(PASTE_TAG, " ").replace(/[`*_#>\[\]]/g, "").replace(/\s+/g, " ").trim();
   return plain.length > REPLY_SNIPPET_CHARS ? `${plain.slice(0, REPLY_SNIPPET_CHARS).trim()}…` : plain;
 };
 const HEADER_HEIGHT = 48;
@@ -1715,10 +1715,11 @@ export default class ClaudeChat extends View {
     const parent = modelOf(this.helper.parentModel).name;
     const tint = this.helperTint ?? c.blue;
     const isTask = this.transcript.items.find((i) => i.kind === ItemKind.User) === item;
-    const lines = item.text.trim().split("\n");
+    const text = item.text.replace(PASTE_TAG, "").trim();
+    const lines = text.split("\n");
     const isLong = lines.length > TASK_PREVIEW_LINES;
     const isOpen = this.expanded.has(item.id);
-    const shown = isLong && !isOpen ? `${lines.slice(0, TASK_PREVIEW_LINES).join("\n")}…` : item.text.trim();
+    const shown = isLong && !isOpen ? `${lines.slice(0, TASK_PREVIEW_LINES).join("\n")}…` : text;
     return v_flex().id(`row-${item.id}`).w_full().pt(12).pb(2).child(v_flex().w_full().gap(6).px(12).py(10).rounded(14)
       .bg(c.canvas).border_1().border_color(`${tint}55`)
       .child(h_flex().gap(6).items_center()
