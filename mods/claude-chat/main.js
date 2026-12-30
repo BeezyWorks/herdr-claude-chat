@@ -230,6 +230,27 @@ const PALETTE = {
   },
 };
 
+function checkedStdout(result, what) {
+  if (result.code !== 0) throw new Error(result.stderr.trim() || `${what} exited ${result.code}`);
+  return result.stdout;
+}
+
+async function readPlain(scriptArgs) {
+  const result = await exec("perl", ["-e", ...scriptArgs], { timeout: CHUNK_TIMEOUT_MS });
+  return checkedStdout(result, "reading the transcript");
+}
+
+// The link to another Mac is slow, so the chunk crosses it gzipped.
+async function readCompressed(machine, scriptArgs) {
+  const remote = await exec("/bin/sh", ["-c", 'perl -e "$1" "$2" "$3" "$4" "$5" | gzip -c | base64', "sh", ...scriptArgs], {
+    on: machine,
+    timeout: REMOTE_CHUNK_TIMEOUT_MS,
+  });
+  const encoded = checkedStdout(remote, "reading the transcript").replace(/\s+/g, "");
+  const local = await exec("/bin/sh", ["-c", 'printf %s "$1" | base64 -D | gunzip -c', "sh", encoded], { timeout: CHUNK_TIMEOUT_MS });
+  return checkedStdout(local, "unpacking the transcript");
+}
+
 const fence = (text) => `~~~~text\n${text}\n~~~~`;
 const clock = (at) => {
   if (!at) return "";
@@ -644,11 +665,10 @@ export default class ClaudeChat extends View {
 
   async readChunk(machine, path, isSkippingPartial) {
     const size = machine ? REMOTE_CHUNK_BYTES : CHUNK_BYTES;
-    const args = ["-e", CHUNK_SCRIPT, path, String(this.bytesRead), String(size), ...(isSkippingPartial ? ["skip"] : [])];
-    const result = await exec("perl", args, { on: machine, timeout: machine ? REMOTE_CHUNK_TIMEOUT_MS : CHUNK_TIMEOUT_MS });
-    if (result.code !== 0) throw new Error(result.stderr.trim() || `reading the transcript exited ${result.code}`);
-    const newline = result.stdout.indexOf("\n");
-    return { bytes: Number(result.stdout.slice(0, newline)), text: result.stdout.slice(newline + 1) };
+    const scriptArgs = [CHUNK_SCRIPT, path, String(this.bytesRead), String(size), isSkippingPartial ? "skip" : ""];
+    const output = machine ? await readCompressed(machine, scriptArgs) : await readPlain(scriptArgs);
+    const newline = output.indexOf("\n");
+    return { bytes: Number(output.slice(0, newline)), text: output.slice(newline + 1) };
   }
 
   refresh(cx) {
