@@ -10,6 +10,7 @@ import { loadCommands, matchCommands } from "./commands.js";
 import { readUsage, levelColor } from "./usage.js";
 import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
+import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 
@@ -36,6 +37,13 @@ const tidyComputerName = (name) => name.trim().replace(/^.*[’']s\s+/, "");
 const modelOf = (id) => MODELS.find((m) => String(id ?? "").includes(m.key)) ?? UNKNOWN_MODEL;
 const BUBBLE_SHARE = 0.78;
 const REFRESH_FALLBACK_MS = 4000;
+const SHELF_REFRESH_MS = 60000;
+const SHELF_PR_LIMIT = 3;
+const SHELF_SLACK_LIMIT = 2;
+const PR_STATE_COLORS = {
+  [PrState.Merged]: "#AF52DE", [PrState.Closed]: "#8E8E93", [PrState.Draft]: "#8E8E93", [PrState.Conflicts]: "#FF3B30",
+  [PrState.Approved]: "#34C759", [PrState.ChangesRequested]: "#FF9F0A", [PrState.InReview]: "#0A84FF",
+};
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
@@ -147,6 +155,8 @@ export default class ClaudeChat extends View {
     this.refresh(cx);
     cx.timer.every(REFRESH_FALLBACK_MS, (cx) => { this.refresh(cx); this.refreshUsage(cx); });
     this.refreshUsage(cx);
+    this.shelf = { prs: [], slack: [], key: null, fetchedAt: 0 };
+    cx.timer.every(SHELF_REFRESH_MS, (cx) => this.updateShelf(cx, true));
     cx.timer.every(500, (cx) => {
       this.saveDraft();
       if (this.voice?.state === "recording") cx.notify();
@@ -238,6 +248,49 @@ export default class ClaudeChat extends View {
     });
   }
 
+  updateShelf(cx, isForced = false) {
+    const links = collectLinks(this.transcript.items);
+    const prLinks = links.prs.slice(0, SHELF_PR_LIMIT);
+    const cwd = terminals().find((x) => x.address === this.terminal)?.cwd ?? null;
+    const key = [cwd, ...prLinks.map((l) => l.url)].join(" ");
+    this.shelf.slack = links.slack.slice(0, SHELF_SLACK_LIMIT);
+    if (!isForced && key === this.shelf.key) return;
+    this.shelf.key = key;
+    cx.spawn(async (cx) => {
+      const [branchPr, ...mentioned] = await Promise.all([
+        fetchBranchPr(cwd, machineOf(this.terminal)),
+        ...prLinks.map((l) => fetchPr(l.url)),
+      ]);
+      if (this.shelf.key !== key) return;
+      const prs = [branchPr, ...mentioned].filter(Boolean);
+      this.shelf.prs = prs.filter((pr, i) => prs.findIndex((p) => p.url === pr.url) === i).slice(0, SHELF_PR_LIMIT);
+      cx.notify();
+    });
+  }
+
+  shelfRow(c) {
+    const { prs, slack } = this.shelf ?? { prs: [], slack: [] };
+    if (prs.length === 0 && slack.length === 0) return null;
+    const chip = (id, url, tip) => h_flex().id(id).flex_none().gap(6).items_center().h(24).px(8).rounded(12)
+      .bg(c.press).cursor_pointer().hover((s) => s.bg(c.hairline)).tooltip(tip).on_click(() => openUrl(url));
+    const prChip = (pr) => {
+      const color = PR_STATE_COLORS[pr.state];
+      return chip(`pr-${pr.url}`, pr.url, `${pr.title}\n${pr.url}`)
+        .child(svg("mods/claude-chat/icons/git-pull-request.svg").size(12).text_color(color))
+        .child(div().flex_none().text_size(11.5).font_semibold().text_color(c.text).child(`#${pr.number}`))
+        .when(Boolean(pr.ticket), (el) => el.child(div().flex_none().text_size(11).text_color(c.meta).child(pr.ticket)))
+        .child(div().max_w(180).truncate().text_size(11.5).text_color(c.text).child(pr.shortTitle))
+        .child(div().flex_none().px(6).rounded(8).bg(`${color}22`).text_size(10.5).font_medium().text_color(color)
+          .child(PR_STATE_LABELS[pr.state]));
+    };
+    const slackChip = (link) => chip(`slack-${link.url}`, link.url, link.url)
+      .child(svg("mods/claude-chat/icons/message-square.svg").size(12).text_color(c.meta))
+      .child(div().max_w(200).truncate().text_size(11.5).text_color(c.text).child(link.label ?? "Slack message"));
+    return h_flex().id("shelf").flex_none().gap(6).px(12).py(5).items_center().overflow_x_scroll()
+      .bg(c.header).border_b(1).border_color(c.hairline)
+      .children([...prs.map(prChip), ...slack.map(slackChip)]);
+  }
+
   // Complete lines not yet parsed. A remote session's transcript is on its machine, so only the new tail comes over.
   async readNewLines(path) {
     const machine = machineOf(this.terminal);
@@ -279,6 +332,7 @@ export default class ClaudeChat extends View {
         this.settlePending();
         this.measureImages(cx);
         this.syncPaneName();
+        this.updateShelf(cx);
         this.error = null;
         this.stickToBottom();
       } catch (error) {
@@ -730,6 +784,7 @@ export default class ClaudeChat extends View {
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .relative()
       .child(this.header(c, status))
+      .when(Boolean(this.shelfRow(c)), (el) => el.child(this.shelfRow(c)))
       .child(this.conversation(c, status))
       .child(this.footer(c, status))
       .when(Boolean(this.isUsageShown), (el) => el.child(this.usageSheet(c)));
