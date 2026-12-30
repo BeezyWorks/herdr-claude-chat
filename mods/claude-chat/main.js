@@ -50,7 +50,7 @@ const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
 const SUGGESTION_LIMIT = 60;
-const SUGGESTION_LIST_HEIGHT = 300;
+const SUGGESTION_ROWS = 8;
 const PICKER_CONTEXT = "ClaudeChatPicker";
 const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
 const COPIED_MS = 1500;
@@ -421,7 +421,6 @@ export default class ClaudeChat extends View {
     const count = this.suggestions?.length ?? 0;
     if (count === 0) return;
     this.suggestionIndex = ((this.suggestionIndex ?? 0) + step + count) % count;
-    this.suggestionScroll.scroll_to_item(this.suggestionIndex);
     cx.notify();
   }
 
@@ -948,17 +947,18 @@ export default class ClaudeChat extends View {
         .child(div().text_size(11).text_color(c.meta).child(resets(window.resetsAt)));
     };
     const contextPercent = usage?.contextSize ? Math.round((usage.contextTokens / usage.contextSize) * 100) : null;
-    const compactButton = div().id("compact").flex_none().px(10).py(3).rounded(10).bg(c.press).text_color(c.blue)
-      .text_size(12).font_medium().cursor_pointer().hover((s) => s.bg(c.hairline))
+    const compactButton = div().id("compact").flex_none().px(6).py(1).rounded(6).text_color(c.blue)
+      .text_size(11).font_medium().cursor_pointer().hover((s) => s.bg(c.press)).tooltip("Summarize the chat so far to free up context")
       .on_click((_e, cx) => this.runCommand("/compact", cx)).child("Compact");
+    const contextColor = levelColor(contextPercent ?? 0, c, c.purple);
     const contextRow = contextPercent === null ? null : v_flex().gap(5)
-      .child(h_flex().items_center().gap(6)
-        .child(div().text_size(17).font_semibold().text_color(levelColor(contextPercent, c, c.purple)).child(`${contextPercent}%`))
-        .child(div().flex_1().text_size(13).font_medium().text_color(c.text).child("of the context window"))
-        .child(compactButton))
-      .child(bar(contextPercent, levelColor(contextPercent, c, c.purple)))
-      .child(div().text_size(11).text_color(c.meta)
-        .child(`${tokens(usage.contextTokens)} of ${tokens(usage.contextSize)} tokens. Compacting summarizes the chat so far to free it up.`));
+      .child(h_flex().items_baseline().gap(6)
+        .child(div().text_size(17).font_semibold().text_color(contextColor).child(`${contextPercent}%`))
+        .child(div().text_size(13).font_medium().text_color(c.text).child("of the context window")))
+      .child(bar(contextPercent, contextColor))
+      .child(h_flex().gap(6).items_center()
+        .child(div().text_size(11).text_color(c.meta).child(`${tokens(usage.contextTokens)} of ${tokens(usage.contextSize)} tokens`))
+        .child(compactButton));
     const footnote = (label, value) => v_flex().flex_1().px(12).py(9).rounded(12).bg(c.canvas)
       .child(div().text_size(11).text_color(c.meta).child(label))
       .child(div().text_size(14).font_semibold().text_color(c.text).child(value));
@@ -969,8 +969,8 @@ export default class ClaudeChat extends View {
           .child(this.rings(c, 84))
           .child(v_flex().flex_1().min_w(0).gap(14)
             .child(row("of this 5-hour session", usage.fiveHour, c.teal))
-            .child(row("of this week", usage.week, c.blue))))
-        .when(Boolean(contextRow), (el) => el.child(contextRow))
+            .child(row("of this week", usage.week, c.blue))
+            .when(Boolean(contextRow), (el) => el.child(contextRow))))
         .child(h_flex().gap(8)
           .child(footnote("Tokens this chat", formatTokens(chatTokens(this.transcript).total)))
           .when(usage.cost !== null, (el) => el.child(footnote("Cost this chat", `$${usage.cost.toFixed(2)}`))));
@@ -1134,8 +1134,8 @@ export default class ClaudeChat extends View {
   copyButton(c, item) {
     const isCopied = this.copiedId === item.id;
     const code = [...item.text.matchAll(CODE_FENCE)].map((m) => m[1].replace(/\n$/, "")).join("\n\n");
-    return h_flex().id(`copy-${item.id}`).absolute().top(6).right(6).gap(4).items_center().px(7).py(3).rounded(8)
-      .bg(c.canvas).border_1().border_color(c.hairline).cursor_pointer().hover((s) => s.bg(c.press))
+    return h_flex().id(`copy-${item.id}`).ml(8).mt(3).gap(4).items_center().px(6).py(2).rounded(8)
+      .cursor_pointer().hover((s) => s.bg(c.press))
       .tooltip("Copy the code")
       .on_click((_e, cx) => {
         cx.write_to_clipboard(code);
@@ -1155,11 +1155,11 @@ export default class ClaudeChat extends View {
     return v_flex().w_full().items_start().pt(isFirstBubble ? (startsRun ? 12 : 6) : 2)
       .when(startsRun, (el) => el.child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name)))
       .child(IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
-        : div().relative().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
+        : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
           .rounded_tl(isFirstBubble ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
           .bg(c.theirs).text_color(c.text)
-          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true))
-          .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item))));
+          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true)))
+      .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
 
   steps(c, item, previous) {
@@ -1233,15 +1233,25 @@ export default class ClaudeChat extends View {
       .hover((s) => s.bg(c.hairline))
       .on_click((_e, cx) => this.pick(cx))
       .child("+");
-    const suggestionList = v_flex().id("suggestions").max_h(SUGGESTION_LIST_HEIGHT).overflow_y_scrollbar()
-      .track_scroll(this.suggestionScroll).px(6).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
-      .children(suggestions.map((command, index) => h_flex().id(`cmd-${command.name}`).gap(10).items_center()
+    const selected = Math.min(this.suggestionIndex ?? 0, Math.max(0, suggestions.length - 1));
+    const previousStart = this.suggestionStart ?? 0;
+    const start = selected < previousStart ? selected
+      : selected >= previousStart + SUGGESTION_ROWS ? selected - SUGGESTION_ROWS + 1
+      : Math.min(previousStart, Math.max(0, suggestions.length - SUGGESTION_ROWS));
+    this.suggestionStart = start;
+    const shown = suggestions.slice(start, start + SUGGESTION_ROWS);
+    const moreNote = (text) => div().px(10).pt(2).text_size(10.5).text_color(c.faint).child(text);
+    const below = suggestions.length - start - shown.length;
+    const suggestionList = v_flex().id("suggestions").px(6).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
+      .when(start > 0, (el) => el.child(moreNote(`↑ ${start} more`)))
+      .children(shown.map((command, offset) => [command, start + offset]).map(([command, index]) => h_flex().id(`cmd-${command.name}`).gap(10).items_center()
         .px(10).py(6).rounded(9).cursor_pointer().bg(index === (this.suggestionIndex ?? 0) ? c.press : c.field)
         .on_hover((isHovered, cx) => { if (isHovered && this.suggestionIndex !== index) { this.suggestionIndex = index; cx.notify(); } })
         .on_mouse_down("left", (_e, cx) => { this.complete(command, cx); cx.stop_propagation(); })
         .child(div().flex_none().text_size(13).font_medium().text_color(c.text).child(`/${command.name}`))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(c.meta).child(command.description))
-        .child(div().flex_none().text_size(10.5).text_color(c.faint).child(command.source))));
+        .child(div().flex_none().text_size(10.5).text_color(c.faint).child(command.source))))
+      .when(below > 0, (el) => el.child(moreNote(`↓ ${below} more`)));
     const isWorking = status === "working";
     const stopButton = div().id("stop").flex_none().w(30).h(30).rounded(15).mb(4)
       .flex().items_center().justify_center().bg(c.text).cursor_pointer().hover((s) => s.opacity(0.85))
