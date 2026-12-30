@@ -163,7 +163,7 @@ export default class ClaudeChat extends View {
       { keystroke: "down", action: "claude-chat-picker-down", context: `${PICKER_CONTEXT} > Input` },
       { keystroke: "escape", action: "claude-chat-picker-close", context: `${PICKER_CONTEXT} > Input` },
     ]);
-    this.savedDraft = shared(this.draftKey()) ?? "";
+    this.savedDraft = shared(this.draftKey()) ?? shared(`claude-chat.draft.${props()?.terminal}`) ?? "";
     if (this.savedDraft) {
       this.draft.set_value(this.savedDraft);
       this.hasDraft = this.savedDraft.trim().length > 0;
