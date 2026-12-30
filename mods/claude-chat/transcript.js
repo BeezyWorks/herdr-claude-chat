@@ -7,7 +7,7 @@ const REMINDER = /<system-reminder[^>]*>[\s\S]*?<\/system-reminder[^>]*>/g;
 // Claude Code records a long or multi-line message sent from the chat as pasted content; show what was typed.
 const PASTED = /<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g;
 
-export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: "note" };
+export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: "note", Agent: "agent" };
 
 export const HelperStatus = { Running: "running", Done: "done", Failed: "failed" };
 const HELPER_TOOLS = new Set(["Agent", "Task"]);
@@ -37,7 +37,9 @@ export function addLines(transcript, lines) {
 function addEntry(transcript, entry) {
   if (entry.type === "ai-title" && entry.aiTitle) transcript.title = entry.aiTitle;
   if ((entry.isSidechain && !transcript.isSidechainKept) || entry.isMeta || entry.isCompactSummary) return;
+  if (entry.type === "queue-operation" && typeof entry.content === "string" && addAgentMessage(transcript, entry.content, entry)) return;
   if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
+    if (addAgentMessage(transcript, String(entry.attachment.prompt ?? ""), entry)) return;
     const shown = userText(String(entry.attachment.prompt ?? ""));
     if (shown && !shown.isNote) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: shown.text, at: entry.timestamp });
     return;
@@ -57,6 +59,7 @@ function addUser(transcript, entry) {
     if (block.type === "tool_result") attachResult(transcript, block, entry);
   }
   const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  if (addAgentMessage(transcript, text, entry)) return;
   if (text.includes("<task-notification>")) settleHelper(transcript, text, entry);
   const hasImage = blocks.some((b) => b.type === "image");
   const shown = userText(text);
@@ -69,6 +72,23 @@ function addUser(transcript, entry) {
   }
   const body = [shown.text, hasImage ? "_[image]_" : ""].filter(Boolean).join("\n\n");
   if (body) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: body, at: entry.timestamp });
+}
+
+// One agent writing to this session (a helper's report): shown as that agent's own bubble, never as the user's.
+const AGENT_MESSAGE = /<agent-message from="([^"]+)">\n?([\s\S]*?)<\/agent-message>/;
+const REPORT_INTRO = /^\[Subagent hand-back\][\s\S]*?The report follows:\n/;
+
+function addAgentMessage(transcript, raw, entry) {
+  const match = raw.replace(/^\[SYSTEM NOTIFICATION[^\n]*\n/, "").trim().match(AGENT_MESSAGE);
+  if (!match || !raw.trim().startsWith("<agent-message") && !raw.includes("\n<agent-message")) return false;
+  const [, agentId, inner] = match;
+  const text = inner.replace(REPORT_INTRO, "").split("\n").map((line) => line.replace(/^ {2}/, "")).join("\n").trim();
+  transcript.seenAgentMessages ??= new Set();
+  const key = `${agentId}:${text}`;
+  if (transcript.seenAgentMessages.has(key)) return true;
+  transcript.seenAgentMessages.add(key);
+  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `agent-${entry.timestamp}-${agentId}`, agentId, text, at: entry.timestamp });
+  return true;
 }
 
 const tag = (text, name) => text.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`))?.[1]?.trim();

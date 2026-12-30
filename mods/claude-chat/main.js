@@ -1467,6 +1467,7 @@ export default class ClaudeChat extends View {
     if (item.kind === ItemKind.User) return this.mine(c, item, previous);
     if (item.kind === ItemKind.Bubble) return this.theirs(c, item, previous, next);
     if (item.kind === ItemKind.Steps) return this.steps(c, item, previous);
+    if (item.kind === ItemKind.Agent) return this.agentBubble(c, item);
     return h_flex().justify_center().pt(10).pb(2)
       .child(div().max_w(this.bubbleWidth()).text_size(11.5).text_color(c.meta).child(item.text));
   }
@@ -1666,6 +1667,24 @@ export default class ClaudeChat extends View {
       .when(Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
         (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
+  }
+
+  // Another agent talking to this session, e.g. a helper's report: its own color and name, never your blue.
+  agentBubble(c, item) {
+    const helper = this.helpers().find((h) => h.agentId === item.agentId);
+    const model = modelOf(helper?.model);
+    const tint = helper ? model.color : c.purple;
+    const who = helper ? `${model.name} helper · ${helper.description}` : "Another Claude";
+    const body = item.text.split(/\n\s*\n/).map((part) => splitMarkers(part.trim()).body).filter(Boolean).join("\n\n");
+    return v_flex().id(`row-${item.id}`).w_full().items_start().pt(12)
+      .child(h_flex().pl(12).pb(3).gap(5).items_center()
+        .child(svg("mods/claude-chat/icons/bot.svg").size(11).text_color(tint))
+        .child(div().text_size(11).font_medium().text_color(tint).child(who))
+        .child(div().text_size(10.5).text_color(c.meta).child(`→ ${this.currentModel().name} · ${clock(item.at)}`)))
+      .child(div().id(`agent-${item.id}`).max_w(this.bubbleWidth()).px(13).py(8).rounded(18).rounded_tl(6)
+        .bg(`${tint}26`).border_1().border_color(`${tint}55`).cursor_pointer()
+        .when(Boolean(helper), (el) => el.tooltip("Open this helper").on_click(() => this.openBackgroundWindow(helper.id)))
+        .child(TextView.markdown(`md-${item.id}`, body).selectable(true)));
   }
 
   isSuperseded(item) {
