@@ -432,7 +432,7 @@ export default class ClaudeChat extends View {
     }
     const path = this.transcriptPath();
     if (!path) {
-      this.error = "Waiting for this Claude session to name its transcript. Send it a message in the terminal once.";
+      this.error = "Waiting for this Claude session to start. Send it a message to begin.";
       cx.notify();
       return;
     }
@@ -457,7 +457,8 @@ export default class ClaudeChat extends View {
         this.error = null;
         this.stickToBottom();
       } catch (error) {
-        this.error = `Couldn't read the transcript: ${error}`;
+        // A new session writes its transcript only once it gets its first message.
+        this.error = /No such file/.test(String(error)) ? null : `Couldn't read the transcript: ${error}`;
       } finally {
         this.isLoading = false;
         cx.notify();
