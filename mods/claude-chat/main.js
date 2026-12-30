@@ -749,7 +749,7 @@ export default class ClaudeChat extends View {
   }
 
   visibleItems() {
-    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed, isMidTurn: p.isMidTurn }));
+    const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed, isStranded: p.isStranded, isMidTurn: p.isMidTurn }));
     const held = this.held.map((h) => ({ kind: ItemKind.User, id: h.id, text: h.text, at: h.at, isHeld: true }));
     return [...this.transcript.items, ...pending, ...held].slice(this.firstShown ?? 0);
   }
@@ -1306,24 +1306,65 @@ export default class ClaudeChat extends View {
     this.scrollToEnd();
     cx.notify();
     cx.spawn(async (cx) => {
-      const isClear = message.isMidTurn || (await this.clearOpenScreen());
-      if (!isClear) {
-        this.logSend("not sent: something is open in the terminal", text);
-        this.error = `${this.currentModel().name} is waiting on something in the terminal, so your message wasn't sent. It's back in the box.`;
-        this.pending = this.pending.filter((p) => p !== message);
-        this.draft.set_value(text);
-        cx.notify();
-        return;
+      try {
+        await this.deliver(message, cx);
+      } catch (error) {
+        await this.settleBrokenSend(message, error, cx);
       }
-      const result = await hc(["send", this.terminal, text]);
-      this.logSend(result.code === 0 ? `sent${message.isMidTurn ? " mid-turn" : ""}` : `send failed: ${(result.stderr || result.stdout).trim()}`, text);
-      if (result.code === 0 && SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
-      if (result.code === 0) this.checkDelivery(message, cx);
-      if (result.code !== 0) {
-        this.error = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
-        this.pending = this.pending.filter((p) => p !== message);
-        this.draft.set_value(text);
-        cx.notify();
+    });
+  }
+
+  async deliver(message, cx) {
+    const { text } = message;
+    const isClear = message.isMidTurn || (await this.clearOpenScreen());
+    if (!isClear) {
+      this.logSend("not sent: something is open in the terminal", text);
+      this.error = `${this.currentModel().name} is waiting on something in the terminal, so your message wasn't sent. It's back in the box.`;
+      this.pending = this.pending.filter((p) => p !== message);
+      this.draft.set_value(text);
+      cx.notify();
+      return;
+    }
+    const result = await hc(["send", this.terminal, text]);
+    this.logSend(result.code === 0 ? `sent${message.isMidTurn ? " mid-turn" : ""}` : `send failed: ${(result.stderr || result.stdout).trim()}`, text);
+    if (result.code === 0 && SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
+    if (result.code === 0) this.checkDelivery(message, cx);
+    if (result.code !== 0) {
+      this.error = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
+      this.pending = this.pending.filter((p) => p !== message);
+      this.draft.set_value(text);
+      cx.notify();
+    }
+  }
+
+  // A send over a slow link can time out after hc pasted the text but before it pressed Enter.
+  async settleBrokenSend(message, error, cx) {
+    this.logSend(`send failed: ${error}`, message.text);
+    const isStranded = await this.isInPromptBox(message.text).catch(() => false);
+    message.isStranded = isStranded;
+    message.isFailed = !isStranded;
+    cx.notify();
+  }
+
+  async isInPromptBox(text) {
+    const screen = (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
+    const typed = screen.split("\n").find((line) => line.startsWith("❯ "));
+    const squash = (value) => value.replace(/\s+/g, " ").trim();
+    return Boolean(typed) && squash(text).startsWith(squash(typed.slice(2)).slice(0, 40)) && squash(typed.slice(2)).length > 0;
+  }
+
+  submitStranded(id, cx) {
+    const message = this.pending.find((p) => p.id === id);
+    if (!message) return;
+    message.isStranded = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await hc(["keys", this.terminal, "enter"]);
+        this.logSend("sent by pressing Enter", message.text);
+        this.checkDelivery(message, cx);
+      } catch (error) {
+        await this.settleBrokenSend(message, error, cx);
       }
     });
   }
@@ -1953,8 +1994,8 @@ export default class ClaudeChat extends View {
         .when(isSettled && !this.helper, (el) => el.child(this.pinButton(c, item)).child(this.copyButton(c, item)))
         .when(isSettled, (el) => el.child(this.replyButton(c, item))).child(bubble))
       .when(!item.isPending && !item.isHeld, (el) => el.child(div().pt(3).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at))))
-      .when(Boolean(item.isPending) && !item.isFailed && !item.isMidTurn, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
-      .when(Boolean(item.isPending) && !item.isFailed && Boolean(item.isMidTurn), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
+      .when(Boolean(item.isPending) && !item.isFailed && !item.isStranded && !item.isMidTurn, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
+      .when(Boolean(item.isPending) && !item.isFailed && !item.isStranded && Boolean(item.isMidTurn), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
         .child(div().pr(4).text_color(c.meta).child("Claude reads it at its next step ·"))
         .child(this.link(c, `now-${item.id}`, "Interrupt and send now", (cx) => this.interrupt(cx)))))
       .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
@@ -1962,6 +2003,9 @@ export default class ClaudeChat extends View {
         .child(this.link(c, `now-${item.id}`, "Send now", (cx) => this.sendHeldNow(item.id, cx)))
         .child(this.link(c, `edit-${item.id}`, "Edit", (cx) => this.editHeld(item.id, cx)))
         .child(this.link(c, `del-${item.id}`, "Delete", (cx) => this.deleteHeld(item.id, cx), c.red))))
+      .when(Boolean(item.isStranded), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
+        .child(div().pr(4).text_color(c.meta).child("Typed into the terminal but not sent ·"))
+        .child(this.link(c, `enter-${item.id}`, "Send it", (cx) => this.submitStranded(item.id, cx)))))
       .when(Boolean(item.isFailed), (el) => el.child(h_flex().id(`retry-${item.id}`).pt(3).pr(4).gap(4).text_size(11).cursor_pointer()
         .on_click((_e, cx) => this.retry(item.id, cx))
         .child(div().text_color(c.red).child("Not delivered."))
