@@ -1661,7 +1661,8 @@ export default class ClaudeChat extends View {
       .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
-      .when(Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered)))
+      .when(Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
+        question.answer ? splitReply(question.answer.text).body.trim() : null)))
       .when(Boolean(question?.answer), (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
@@ -1736,10 +1737,11 @@ export default class ClaudeChat extends View {
     this.sendText(`> ↩ ${snippetOf(item.text)}\n${text}`, cx);
   }
 
-  optionButtons(c, item, options, isAnswered) {
+  optionButtons(c, item, options, isAnswered, picked) {
     const pill = (id, label, action, isQuiet) => div().id(id).px(12).py(5).rounded(14)
-      .border_1().border_color(isAnswered ? c.hairline : isQuiet ? c.fieldBorder : c.blue).text_size(12.5).font_medium()
-      .text_color(isAnswered ? c.meta : isQuiet ? c.text : c.blue)
+      .when(label === picked, (el) => el.bg(c.blue))
+      .border_1().border_color(label === picked ? c.blue : isAnswered ? c.hairline : isQuiet ? c.fieldBorder : c.blue).text_size(12.5).font_medium()
+      .text_color(label === picked ? MESSAGE_TEXT : isAnswered ? c.meta : isQuiet ? c.text : c.blue)
       .when(!isAnswered, (el) => el.cursor_pointer().hover((s) => s.bg(`${c.blue}1A`)).on_click((_e, cx) => action(cx)))
       .child(label);
     return h_flex().flex_wrap().gap(6).pl(2).pt(6).max_w(this.bubbleWidth())
