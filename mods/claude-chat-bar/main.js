@@ -14,12 +14,12 @@ const MAX_HEIGHT = 1400;
 const SHEETS_KEY = "claude-chat.sheets";
 
 // Kept in step with sheetLayout in claude-chat/main.js.
-function sheetLayout({ terminal, title, isOwned, key, at, width, height, surface }) {
+function sheetLayout({ terminal, content, title, isOwned, key, at, width, height, surface }) {
   return {
     type: "column",
     children: [
-      { type: "column", background: surface, padding: [8, 10], children: [{ type: "block", radius: 10, border: { width: 1, color: "border" }, content: { terminal } }] },
-      { type: "block", size: { px: SHEET_BAR_HEIGHT }, content: { mod: "claude-chat-bar", props: { title, terminal, isOwned, key, at, width, height, surface } } },
+      { type: "column", background: surface, padding: [8, 10], children: [{ type: "block", radius: 10, border: { width: 1, color: "border" }, content: content ?? { terminal } }] },
+      { type: "block", size: { px: SHEET_BAR_HEIGHT }, content: { mod: "claude-chat-bar", props: { title, terminal, content, isOwned, key, at, width, height, surface } } },
     ],
   };
 }
