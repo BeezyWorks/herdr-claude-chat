@@ -83,23 +83,38 @@ const RAIL_HEADER_HEIGHT = 56;
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
-const MARKER_LINE = /^> (↩|❗|📌) ?([^\n]*)(?:\n+|$)/;
+const MARKER_LINE = /^> (↩|❗|📌|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
+const OPTION_LINE = /^> → ([^\n]+)\n?/gm;
 const splitMarkers = (text) => {
-  const marks = { quote: null, isImportant: false, pin: null };
+  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false };
+  const lead = [];
   let body = text;
   for (let match = body.match(MARKER_LINE); match; match = body.match(MARKER_LINE)) {
     if (match[1] === "↩") marks.quote = match[2].trim();
     if (match[1] === "❗") marks.isImportant = true;
     if (match[1] === "📌") marks.pin = match[2].trim() || "Pinned";
-    const sameLine = match[1] === "❗" ? match[2].trim() : "";
-    body = sameLine ? `${sameLine}\n${body.slice(match[0].length)}`.trim() : body.slice(match[0].length);
+    if (match[1] === "❓") marks.isQuestion = true;
+    if (match[1] === "→" && match[2].trim()) marks.options = [...marks.options, match[2].trim()];
+    if (match[1] === "⏳") marks.isProgress = true;
+    if (match[1] === "✅") marks.isDone = true;
+    if (match[1] === "💭") marks.isAside = true;
+    if (["❗", "❓", "⏳", "✅", "💭"].includes(match[1]) && match[2].trim()) lead.push(match[2].trim());
+    body = body.slice(match[0].length);
   }
-  return { ...marks, body };
+  // Answer options may also come after the question, one "> → option" line each.
+  const trailing = [...body.matchAll(OPTION_LINE)].map((m) => m[1].trim());
+  const rest = body.replace(OPTION_LINE, "").trim();
+  return { ...marks, options: [...marks.options, ...trailing], body: [...lead, rest].filter(Boolean).join("\n") };
 };
 const splitReply = splitMarkers;
 const pinsHiddenKey = (terminal) => `claude-chat.pins-hidden.${terminal}`;
 const OPEN_SHEET_KEY = "claude-chat.open-sheet";
 const PINS_SHEET_HEIGHT = 440;
+const sameSnippet = (a, b) => {
+  const trim = (x) => x.replace(/…$/, "").trim();
+  return Boolean(a && b) && (trim(a).startsWith(trim(b)) || trim(b).startsWith(trim(a)));
+};
+const questionsDoneKey = (terminal) => `claude-chat.questions-done.${terminal}`;
 const snippetOf = (text) => {
   const plain = splitReply(text).body.replace(/[`*_#>\[\]]/g, "").replace(/\s+/g, " ").trim();
   return plain.length > REPLY_SNIPPET_CHARS ? `${plain.slice(0, REPLY_SNIPPET_CHARS).trim()}…` : plain;
@@ -420,6 +435,7 @@ export default class ClaudeChat extends View {
     const name = this.dropShown;
     const spec = {
       links: { title: "Pull requests and links", height: 380, body: () => this.linksCard(c), note: "" },
+      questions: { title: "Waiting on you", height: 460, body: () => this.questionsList(c), note: `${this.waitingQuestions().length}` },
       pins: { title: "Pinned", height: PINS_SHEET_HEIGHT, body: () => this.pinsList(c), note: `${this.pins().length}` },
     }[name];
     if (!spec) return div();
@@ -1300,6 +1316,7 @@ export default class ClaudeChat extends View {
         .when(Boolean(this.isUsageOpen), (el) => el.bg(`${c.blue}26`))
         .hover((s) => s.bg(this.isUsageOpen ? `${c.blue}33` : c.iconHover)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
+      .when(this.waitingQuestions().length > 0, (el) => el.child(this.questionsButton(c)))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
       .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "links-toggle", "mods/claude-chat/icons/git-pull-request.svg",
@@ -1620,11 +1637,15 @@ export default class ClaudeChat extends View {
     const isFirstBubble = previous?.kind !== ItemKind.Bubble;
     const isLastBubble = next?.kind !== ItemKind.Bubble;
     const model = modelOf(item.model);
-    const { quote, body, isImportant, pin } = splitMarkers(item.text);
+    const { quote, body, isImportant, pin, isQuestion, options, isProgress, isDone, isAside } = splitMarkers(item.text);
+    if (isProgress && this.isSuperseded(item)) return this.foldedProgress(c, item, body);
+    const question = isQuestion ? this.questionState(item) : null;
     const bubble = IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
-      : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
+      : div().max_w(this.bubbleWidth()).px(13).py(isProgress || isAside ? 6 : 8).rounded(18)
         .rounded_tl(isFirstBubble && !quote ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
-        .bg(isImportant ? c.important : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
+        .bg(isImportant ? c.important : isAside || isProgress ? c.canvas : this.helper ? `${this.helperTint ?? c.blue}24` : c.theirs).text_color(c.text)
+        .when(isAside || isProgress, (el) => el.border_1().border_color(c.hairline).opacity(0.75))
+        .when(Boolean(question) && !question?.isAnswered, (el) => el.border_2().border_color(c.blue))
         .child(TextView.markdown(`md-${item.id}`, body).selectable(true));
     const tag = (icon, color, label) => h_flex().gap(4).items_center().px(12).pb(3)
       .child(svg(icon).size(11).text_color(color))
@@ -1634,8 +1655,101 @@ export default class ClaudeChat extends View {
       .when(Boolean(quote), (el) => el.child(this.replyQuote(c, quote, false)))
       .when(isImportant, (el) => el.child(tag("mods/claude-chat/icons/alert.svg", c.amber, "Important")))
       .when(Boolean(pin), (el) => el.child(tag("mods/claude-chat/icons/pin.svg", c.blue, `Pinned · ${pin}`)))
+      .when(Boolean(question), (el) => el.child(tag("mods/claude-chat/icons/question.svg", question.isAnswered ? c.meta : c.blue,
+        question.isAnswered ? "Answered" : "Waiting on you")))
+      .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
+      .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item)))
+      .when(Boolean(question) && options.length > 0, (el) => el.child(this.optionButtons(c, item, options, question.isAnswered)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
+  }
+
+  isSuperseded(item) {
+    const items = this.transcript.items;
+    for (let i = items.indexOf(item) + 1; i < items.length; i++) {
+      if (items[i].kind === ItemKind.User) return false;
+      if (items[i].kind === ItemKind.Bubble && !splitMarkers(items[i].text).isProgress) return true;
+    }
+    return false;
+  }
+
+  foldedProgress(c, item, body) {
+    const isOpen = this.expanded.has(item.id);
+    return div().id(`row-${item.id}`).w_full().pl(12).pt(2).cursor_pointer().on_click((_e, cx) => this.toggle(item.id, cx))
+      .child(isOpen
+        ? div().max_w(this.bubbleWidth()).text_size(12).text_color(c.meta).child(TextView.markdown(`md-${item.id}`, body))
+        : div().max_w(this.bubbleWidth()).truncate().text_size(11).text_color(c.faint).child(`· ${body.replace(/\s+/g, " ")}`));
+  }
+
+  questionState(item) {
+    const snippet = snippetOf(item.text);
+    const { options } = splitMarkers(item.text);
+    const items = this.transcript.items;
+    const later = items.slice(items.indexOf(item) + 1).filter((i) => i.kind === ItemKind.User);
+    const isReplied = later.some((u) => {
+      const { quote, body } = splitReply(u.text);
+      return sameSnippet(quote, snippet) || options.includes(body.trim());
+    });
+    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id);
+    return { isAnswered: isReplied || isDismissed, snippet, options };
+  }
+
+  answer(item, text, cx) {
+    this.sendText(`> ↩ ${snippetOf(item.text)}\n${text}`, cx);
+  }
+
+  optionButtons(c, item, options, isAnswered) {
+    return h_flex().flex_wrap().gap(6).pl(2).pt(6).max_w(this.bubbleWidth())
+      .children(options.map((option, index) => div().id(`opt-${item.id}-${index}`).px(12).py(5).rounded(14)
+        .border_1().border_color(isAnswered ? c.hairline : c.blue).text_size(12.5).font_medium()
+        .text_color(isAnswered ? c.meta : c.blue)
+        .when(!isAnswered, (el) => el.cursor_pointer().hover((s) => s.bg(`${c.blue}1A`)).on_click((_e, cx) => this.answer(item, option, cx)))
+        .child(option)));
+  }
+
+  questions() {
+    return (this.transcript?.items ?? [])
+      .filter((i) => i.kind === ItemKind.Bubble && splitMarkers(i.text).isQuestion)
+      .map((item) => ({ item, ...splitMarkers(item.text), ...this.questionState(item) }));
+  }
+
+  waitingQuestions() {
+    return this.questions().filter((q) => !q.isAnswered).reverse();
+  }
+
+  dismissQuestion(id, cx) {
+    setShared(questionsDoneKey(this.terminal), [...(shared(questionsDoneKey(this.terminal)) ?? []), id]);
+    if (this.waitingQuestions().length === 0) this.setDropOpen(null, cx);
+    cx.notify();
+  }
+
+  questionsList(c) {
+    const card = (q) => v_flex().id(`q-${q.item.id}`).gap(8).px(12).py(10).rounded(14).bg(c.theirs).border_1().border_color(`${c.blue}55`)
+      .child(h_flex().gap(6).items_center()
+        .child(svg("mods/claude-chat/icons/question.svg").size(12).text_color(c.blue))
+        .child(div().flex_1().text_size(10.5).font_semibold().text_color(c.blue).child("WAITING ON YOU"))
+        .child(div().text_size(10.5).text_color(c.meta).child(clock(q.item.at))))
+      .child(TextView.markdown(`q-md-${q.item.id}`, q.body).selectable(true))
+      .when(q.options.length > 0, (el) => el.child(this.optionButtons(c, q.item, q.options, false)))
+      .child(h_flex().gap(4).text_size(11.5)
+        .child(this.link(c, `q-reply-${q.item.id}`, "Reply", (cx) => {
+          this.replyTo = { id: q.item.id, snippet: q.snippet, who: this.currentModel().name };
+          this.setDropOpen(null, cx);
+          this.draft.focus();
+        }))
+        .child(this.link(c, `q-done-${q.item.id}`, "Mark answered", (cx) => this.dismissQuestion(q.item.id, cx), c.meta)));
+    const waiting = this.waitingQuestions();
+    return v_flex().gap(8)
+      .when(waiting.length === 0, (el) => el.child(div().px(6).py(10).text_size(13).text_color(c.meta).child("Nothing waiting on you.")))
+      .children(waiting.map(card));
+  }
+
+  questionsButton(c) {
+    const count = this.waitingQuestions().length;
+    return div().relative().child(this.iconButton(c, "questions-toggle", "mods/claude-chat/icons/question.svg",
+      `${count} waiting on you`, this.drop === "questions", (cx) => this.toggleDrop("questions", cx)))
+      .child(div().absolute().top(-2).right(-2).min_w(14).h(14).px(3).rounded(7).bg(c.blue)
+        .flex().items_center().justify_center().text_size(9).font_semibold().text_color(MESSAGE_TEXT).child(String(count)));
   }
 
   steps(c, item, previous) {
