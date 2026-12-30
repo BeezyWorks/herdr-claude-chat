@@ -10,6 +10,7 @@ import { loadCommands, matchCommands } from "./commands.js";
 import { readUsage, levelColor } from "./usage.js";
 import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
+import { parseAsk, emptyAnswer, isAnswered, pick, answerSteps } from "./ask.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
@@ -175,6 +176,7 @@ const PREVIEW_LINE_HEIGHT = 18;
 const PROGRESS_BAR_WIDTH = 44;
 const FOLD_SPRING = { response: 380, damping: 0.86 };
 const FOLD_MOTION = { duration: 220, easing: "ease-out" };
+const ASK_KEY_GAP_SECONDS = "0.15";
 const CATCH_UP_PROMPT = "Catch me up: post one status card (\"> 🧭 Status\") with where we are, what's next, and what's waiting on me. Keep each part short.";
 const EXPLAIN_PROMPT = "Explain this more simply, in plain words.";
 const PLUGIN_OPTIONS = ["Approve", "Skip"];
@@ -975,6 +977,13 @@ export default class ClaudeChat extends View {
     }
     const text = this.draft.value().trim();
     if (!text || !this.terminal) return;
+    const ask = this.currentAsk();
+    if (ask?.input.questions.length === 1) {
+      this.draft.set_value("");
+      this.hasDraft = false;
+      this.sendAsk(ask, [{ picked: [], other: text }], cx);
+      return;
+    }
     if (this.dialog) {
       this.draft.set_value("");
       this.hasDraft = false;
@@ -995,13 +1004,35 @@ export default class ClaudeChat extends View {
     this.hold(text, cx);
   }
 
+  // Herdr's status says when a question waits; a chat opened on a bare terminal has no status, so a question
+  // step with no answer yet in the transcript counts too.
+  isAskWaiting() {
+    if (this.agent()?.status === "blocked") return true;
+    const last = this.transcript.items.at(-1);
+    const step = last?.kind === ItemKind.Steps ? last.steps.at(-1) : null;
+    return step?.name === "AskUserQuestion" && step.output === null;
+  }
+
+  currentAsk() {
+    return this.askText && this.isAskWaiting() ? parseAsk(this.askText, this.transcript) : null;
+  }
+
+  async readAskText() {
+    const machine = machineOf(this.terminal);
+    const id = machine ? this.terminal.slice(machine.length + 1) : this.terminal;
+    const result = await exec("/bin/sh", ["-c", `cat "$HOME/.config/herdr-app/data/claude-chat/${id}.ask.json" 2>/dev/null`],
+      { on: machine || null, timeout: 10000 }).catch(() => null);
+    return result?.code === 0 ? result.stdout : null;
+  }
+
   watchDialog(cx) {
-    if (this.agent()?.status !== "blocked") {
-      if (this.dialog) { this.dialog = null; cx.notify(); }
+    if (!this.isAskWaiting()) {
+      if (this.dialog || this.askText) { this.dialog = null; this.askText = null; cx.notify(); }
       return;
     }
     cx.spawn(async (cx) => {
-      const screen = await hc(["read", this.terminal, "--lines", "45"]);
+      const [screen, askText] = await Promise.all([hc(["read", this.terminal, "--lines", "45"]), this.readAskText()]);
+      if (askText !== this.askText) this.askText = askText;
       const dialog = readDialog(screen.stdout ?? "");
       if (dialog?.key !== this.dialog?.key) {
         this.dialog = dialog;
@@ -1657,7 +1688,8 @@ export default class ClaudeChat extends View {
       .on_click((_e, cx) => { this.firstShown = Math.max(0, (this.firstShown ?? 0) - SHOWN_STEP); this.isPinned = false; cx.notify(); })
       .child(`Show earlier messages (${hidden})`);
     const isTyping = status === "working";
-    const hasCard = status === "blocked" && Boolean(this.dialog);
+    const ask = this.currentAsk();
+    const hasCard = Boolean(ask) || (status === "blocked" && Boolean(this.dialog));
     this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (isTyping ? 1 : 0) + (hasCard ? 1 : 0) + 1;
     return v_flex().id("conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
       .px(14).pt(8).pb(10)
@@ -1666,7 +1698,7 @@ export default class ClaudeChat extends View {
       .when(hidden > 0, (el) => el.child(earlier))
       .children(rows)
       .when(isTyping, (el) => el.child(this.typing(c)))
-      .when(hasCard, (el) => el.child(this.dialogCard(c)))
+      .when(hasCard, (el) => el.child(ask ? this.askCard(c, ask) : this.dialogCard(c)))
       .child(div().h(1));
   }
 
@@ -2444,24 +2476,146 @@ export default class ClaudeChat extends View {
         .child(TextView.markdown(`out-${step.id}`, fence(body)).selectable(true))));
   }
 
+  askAnswers(step) {
+    if (this.askId !== step.id) {
+      this.askId = step.id;
+      this.askState = step.input.questions.map(emptyAnswer);
+      this.askOtherIndex = null;
+      this.isAskSending = false;
+    }
+    return this.askState;
+  }
+
+  isQuickAsk(step) {
+    return step.input.questions.length === 1 && !step.input.questions[0].multiSelect;
+  }
+
+  pickAsk(step, questionIndex, optionIndex, cx) {
+    const answers = this.askAnswers(step);
+    answers[questionIndex] = pick(step.input.questions[questionIndex], answers[questionIndex], optionIndex);
+    if (this.isQuickAsk(step)) this.sendAsk(step, answers, cx);
+    cx.notify();
+  }
+
+  startAskOther(step, questionIndex, cx) {
+    this.askOtherInput ??= InputState.new({ placeholder: "Type your answer" });
+    if (!this.isAskOtherWired) {
+      this.isAskOtherWired = true;
+      this.askOtherInput.on("submit", (_e, cx) => this.finishAskOther(true, cx));
+      this.askOtherInput.on("blur", (_e, cx) => this.finishAskOther(false, cx));
+    }
+    this.askOtherInput.set_value(this.askAnswers(step)[questionIndex].other);
+    this.askOtherIndex = questionIndex;
+    cx.notify();
+    cx.timer.after(16, () => this.askOtherInput.focus());
+  }
+
+  finishAskOther(isSubmit, cx) {
+    const index = this.askOtherIndex;
+    if (index === null || index === undefined || !this.askState) return;
+    const question = this.askStep?.input.questions[index];
+    const value = this.askOtherInput.value();
+    const answer = this.askState[index];
+    this.askState[index] = question?.multiSelect ? { ...answer, other: value } : { picked: value.trim() ? [] : answer.picked, other: value };
+    this.askOtherIndex = null;
+    if (isSubmit && this.askStep && this.isQuickAsk(this.askStep) && value.trim()) this.sendAsk(this.askStep, this.askState, cx);
+    cx.notify();
+  }
+
+  sendAsk(step, answers, cx) {
+    if (this.isAskSending) return;
+    this.isAskSending = true;
+    cx.notify();
+    const steps = answerSteps(step.input.questions, answers);
+    cx.spawn(async (cx) => {
+      for (const action of steps) {
+        const args = action.text !== undefined ? ["send", "--force", this.terminal, action.text] : ["keys", this.terminal, ...action.keys];
+        if (action.keys?.length === 0) continue;
+        const result = await hc(args);
+        if (result.code !== 0) {
+          this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
+          this.isAskSending = false;
+          break;
+        }
+        await exec("sleep", [ASK_KEY_GAP_SECONDS]).catch(() => null);
+      }
+      cx.notify();
+    });
+  }
+
+  askCard(c, step) {
+    this.askStep = step;
+    const questions = step.input.questions;
+    const answers = this.askAnswers(step);
+    const isQuick = this.isQuickAsk(step);
+    const canSend = !this.isAskSending && answers.every(isAnswered);
+    const mark = (question, isPicked) => div().flex_none().mt(1).size(20).rounded(question.multiSelect ? 6 : 10).flex().items_center().justify_center()
+      .when(isPicked, (el) => el.bg(c.blue).child(svg("mods/claude-chat/icons/check.svg").size(12).text_color(MESSAGE_TEXT)))
+      .when(!isPicked, (el) => el.border_2().border_color(c.fieldBorder));
+    const row = (id, index, content) => h_flex().id(id).w_full().gap(10).items_start().px(14).py(9)
+      .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
+      .child(content);
+    const option = (question, qi) => (o, oi) => {
+      const isPicked = answers[qi].picked.includes(oi);
+      return row(`ask-${qi}-${oi}`, oi, h_flex().flex_1().gap(10).items_start()
+        .child(mark(question, isPicked))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().text_size(13.5).font_medium().text_color(c.text).child(o.label))
+          .when(Boolean(o.description), (el) => el.child(div().text_size(12).text_color(c.meta).child(o.description)))))
+        .cursor_pointer().hover((s) => s.bg(c.press))
+        .on_click((_e, cx) => this.pickAsk(step, qi, oi, cx));
+    };
+    const other = (question, qi) => {
+      const typed = answers[qi].other.trim();
+      if (this.askOtherIndex === qi) {
+        return row(`ask-${qi}-other`, 1, div().flex_1().h(22).text_size(13.5).child(Input.new(this.askOtherInput)));
+      }
+      return row(`ask-${qi}-other`, 1, h_flex().flex_1().gap(10).items_start()
+        .child(mark(question, Boolean(typed)))
+        .child(div().flex_1().text_size(13.5).text_color(typed ? c.text : c.meta).child(typed || "Type something else…")))
+        .cursor_pointer().hover((s) => s.bg(c.press))
+        .on_click((_e, cx) => this.startAskOther(step, qi, cx));
+    };
+    const section = (question, qi) => v_flex().w_full().gap(6)
+      .child(v_flex().px(4).gap(1)
+        .when(Boolean(question.header), (el) => el.child(div().text_size(11).font_semibold().text_color(c.meta)
+          .child(`${question.header.toUpperCase()}${question.multiSelect ? " · PICK ANY" : ""}`)))
+        .child(div().text_size(14).font_medium().text_color(c.text).child(question.question)))
+      .child(v_flex().w_full().rounded(14).overflow_hidden().bg(c.canvas)
+        .children(question.options.map(option(question, qi)))
+        .child(other(question, qi)));
+    const send = div().id("ask-send").w_full().py(9).rounded(12).flex().justify_center()
+      .text_size(14).font_semibold()
+      .bg(canSend ? c.blue : c.press).text_color(canSend ? MESSAGE_TEXT : c.meta)
+      .when(canSend, (el) => el.cursor_pointer().on_click((_e, cx) => this.sendAsk(step, answers, cx)))
+      .child(this.isAskSending ? "Sending…" : questions.length > 1 ? "Send answers" : "Send answer");
+    return v_flex().w_full().items_start().pt(12)
+      .child(this.cardShell(c, { icon: "mods/claude-chat/icons/question.svg", tint: c.blue,
+        title: questions.length > 1 ? `${questions.length} questions for you` : "A question for you",
+        subtitle: isQuick ? "Tap an answer, or type one below" : "Pick your answers, then send" })
+        .child(v_flex().px(10).pb(12).gap(14)
+          .children(questions.map(section))
+          .when(!isQuick || this.isAskSending, (el) => el.child(send))));
+  }
+
   dialogCard(c) {
     const dialog = this.dialog;
-    const model = this.currentModel();
     const mono = settings().font_family ?? "Geist Mono";
-    const option = (o) => v_flex().id(`opt-${o.number}`).w_full().px(14).py(9).gap(2).rounded(14)
-      .bg(c.canvas).border_1().border_color(c.hairline).cursor_pointer().opacity(this.isAnswering ? 0.5 : 1)
-      .hover((s) => s.border_color(c.blue).bg(c.press))
+    const option = (o, index) => h_flex().id(`opt-${o.number}`).w_full().gap(10).items_start().px(14).py(9)
+      .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
+      .cursor_pointer().opacity(this.isAnswering ? 0.5 : 1).hover((s) => s.bg(c.press))
       .on_click((_e, cx) => this.choose(o.number, cx))
-      .child(div().text_size(13.5).font_medium().text_color(c.blue).child(o.label))
-      .when(Boolean(o.detail), (el) => el.child(div().text_size(12).text_color(c.meta).child(o.detail)));
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().text_size(13.5).font_medium().text_color(index === 0 ? c.blue : c.text).child(o.label))
+        .when(Boolean(o.detail), (el) => el.child(div().text_size(12).text_color(c.meta).child(o.detail))));
     return v_flex().w_full().items_start().pt(12)
-      .child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name))
-      .child(v_flex().max_w(this.bubbleWidth()).w_full().px(12).py(12).gap(8).rounded(18).rounded_bl(6).bg(c.theirs)
-        .when(dialog.details.length > 0, (el) => el.child(div().w_full().px(10).py(8).rounded(10).bg(c.code)
-          .text_size(11.5).font_family(mono).text_color(c.text).child(dialog.details.join("\n"))))
-        .child(div().px(2).text_size(14).font_medium().text_color(c.text).child(dialog.question))
-        .children(dialog.options.map(option))
-        .child(div().px(2).text_size(11.5).text_color(c.meta).child("Or type an answer below.")));
+      .child(this.cardShell(c, { icon: "mods/claude-chat/icons/question.svg", tint: c.amber,
+        title: "Claude needs your OK", subtitle: "Tap an answer, or type one below" })
+        .child(v_flex().px(10).pb(12).gap(10)
+          .child(div().px(4).text_size(14).font_medium().text_color(c.text).child(dialog.question))
+          .when(dialog.details.length > 0, (el) => el.child(div().w_full().px(10).py(8).rounded(10).bg(c.code)
+            .text_size(11.5).font_family(mono).text_color(c.text).child(dialog.details.join("\n"))))
+          .child(v_flex().w_full().rounded(14).overflow_hidden().bg(c.canvas).children(dialog.options.map(option)))));
   }
 
   typing(c) {
@@ -2474,7 +2628,7 @@ export default class ClaudeChat extends View {
   }
 
   footer(c, status) {
-    const isBlocked = status === "blocked" && !this.dialog;
+    const isBlocked = status === "blocked" && !this.dialog && !this.currentAsk();
     const name = this.currentModel().name;
     const canSend = Boolean(this.hasDraft);
     const suggestions = this.suggestions ?? [];

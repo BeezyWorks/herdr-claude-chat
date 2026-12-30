@@ -37,11 +37,12 @@ mkdir -p "$(dirname "$SETTINGS")"
 cp "$SETTINGS" "$SETTINGS.backup-claude-chat"
 HAS_STATUS_LINE=$(jq -r 'if .statusLine and (.statusLine.command // "" | test("usage-capture.sh") | not) then "yes" else "no" end' "$SETTINGS")
 jq --arg hooks "$REPO/hooks" --arg hasStatusLine "$HAS_STATUS_LINE" '
-  def ours: test("claude-chat|label-transcript.sh|open-chat.sh|usage-capture.sh");
+  def ours: test("claude-chat|label-transcript.sh|open-chat.sh|usage-capture.sh|capture-ask.sh");
   def hook($file; $timeout): {hooks: [{type: "command", command: ("\u0027" + $hooks + "/" + $file + "\u0027"), timeout: $timeout}]};
   def without_ours: map(.hooks |= map(select(.command | ours | not))) | map(select(.hooks | length > 0));
   .hooks.SessionStart = ((.hooks.SessionStart // []) | without_ours) + [hook("label-transcript.sh"; 5), hook("open-chat.sh"; 10)]
   | .hooks.UserPromptSubmit = ((.hooks.UserPromptSubmit // []) | without_ours) + [hook("label-transcript.sh"; 5)]
+  | .hooks.PreToolUse = ((.hooks.PreToolUse // []) | without_ours) + [{matcher: "AskUserQuestion"} + hook("capture-ask.sh"; 5)]
   | if $hasStatusLine == "yes" then . else .statusLine = {type: "command", command: ("\u0027" + $hooks + "/usage-capture.sh\u0027"), padding: 0} end
 ' "$SETTINGS.backup-claude-chat" > "$SETTINGS"
 echo "Added the hooks to $SETTINGS (the old copy is $SETTINGS.backup-claude-chat)."
