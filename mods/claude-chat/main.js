@@ -147,6 +147,7 @@ function parseUpdates(text) {
   return match ? [{ number: Number(match[1]), status: match[2].toLowerCase(), note: match[3].trim() }] : [];
 }
 const pinsHiddenKey = (terminal) => `claude-chat.pins-hidden.${terminal}`;
+const pinsAddedKey = (terminal) => `claude-chat.pins-added.${terminal}`;
 const OPEN_SHEET_KEY = "claude-chat.open-sheet";
 const PINS_SHEET_HEIGHT = 440;
 const sameSnippet = (a, b) => {
@@ -1519,15 +1520,40 @@ export default class ClaudeChat extends View {
 
   pins() {
     const hidden = new Set(shared(pinsHiddenKey(this.terminal)) ?? []);
+    const added = new Set(shared(pinsAddedKey(this.terminal)) ?? []);
+    const isPinnable = (i) => (i.kind === ItemKind.Bubble || i.kind === ItemKind.User) && !hidden.has(i.id);
     return (this.transcript?.items ?? [])
-      .filter((i) => i.kind === ItemKind.Bubble && !hidden.has(i.id))
-      .map((i) => ({ item: i, ...splitMarkers(i.text) }))
+      .filter((i) => isPinnable(i) && (i.kind === ItemKind.Bubble || added.has(i.id)))
+      .map((i) => {
+        const marks = splitMarkers(i.text);
+        return { item: i, ...marks, pin: marks.pin ?? (added.has(i.id) ? snippetOf(i.text) : null) };
+      })
       .filter((p) => p.pin)
       .filter((p, index, all) => !p.status || all.slice(index + 1).every((later) => !later.status))
       .reverse();
   }
 
+  isItemPinned(id) {
+    const key = [this.transcript?.items.length ?? 0, ...(shared(pinsHiddenKey(this.terminal)) ?? []), "|", ...(shared(pinsAddedKey(this.terminal)) ?? [])].join(",");
+    if (this.pinnedIdsKey !== key) {
+      this.pinnedIdsKey = key;
+      this.pinnedIds = new Set(this.pins().map((p) => p.item.id));
+    }
+    return this.pinnedIds.has(id);
+  }
+
+  togglePin(id, cx) {
+    if (this.isItemPinned(id)) {
+      this.unpin(id, cx);
+      return;
+    }
+    setShared(pinsHiddenKey(this.terminal), (shared(pinsHiddenKey(this.terminal)) ?? []).filter((h) => h !== id));
+    setShared(pinsAddedKey(this.terminal), [...(shared(pinsAddedKey(this.terminal)) ?? []), id]);
+    cx.notify();
+  }
+
   unpin(id, cx) {
+    setShared(pinsAddedKey(this.terminal), (shared(pinsAddedKey(this.terminal)) ?? []).filter((a) => a !== id));
     setShared(pinsHiddenKey(this.terminal), [...(shared(pinsHiddenKey(this.terminal)) ?? []), id]);
     if (this.pins().length === 0) this.setDropOpen(null, cx);
     cx.notify();
@@ -1839,10 +1865,14 @@ export default class ClaudeChat extends View {
     return this.trackHover(v_flex().id(`row-${item.id}`).w_full().items_end().pt(stamp ? 0 : 10), item)
       .when(Boolean(stamp), (el) => el.child(stamp))
       .when(Boolean(quote), (el) => el.child(this.replyQuote(c, quote, true)))
-      .child(h_flex().items_center().gap(4).when(isSettled, (el) => el.child(this.replyButton(c, item))).child(bubble))
+      .child(h_flex().items_center().gap(4)
+        .when(isSettled && !this.helper, (el) => el.child(this.pinButton(c, item)).child(this.copyButton(c, item)))
+        .when(isSettled, (el) => el.child(this.replyButton(c, item))).child(bubble))
       .when(!item.isPending && !item.isHeld, (el) => el.child(div().pt(3).pr(4).text_size(10.5).text_color(c.meta).child(clock(item.at))))
-      .when(Boolean(item.isPending) && !item.isFailed, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta)
-        .child(item.isMidTurn ? "Sent · Claude reads it at its next step" : "Sending…")))
+      .when(Boolean(item.isPending) && !item.isFailed && !item.isMidTurn, (el) => el.child(div().pt(3).pr(4).text_size(11).text_color(c.meta).child("Sending…")))
+      .when(Boolean(item.isPending) && !item.isFailed && Boolean(item.isMidTurn), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
+        .child(div().pr(4).text_color(c.meta).child("Claude reads it at its next step ·"))
+        .child(this.link(c, `now-${item.id}`, "Interrupt and send now", (cx) => this.interrupt(cx)))))
       .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
         .child(div().pr(4).text_color(c.meta).child("Waiting until done ·"))
         .child(this.link(c, `now-${item.id}`, "Send now", (cx) => this.sendHeldNow(item.id, cx)))
@@ -1992,6 +2022,7 @@ export default class ClaudeChat extends View {
       .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item))
+        .when(!this.helper, (el) => el.child(this.copyButton(c, item)).child(this.pinButton(c, item)))
         .when(!card && !isProgress && !this.helper, (el) => el.child(this.explainButton(c, item))))
       .when(!card && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
@@ -2152,6 +2183,31 @@ export default class ClaudeChat extends View {
       .when(Boolean(intro), (el) => el.child(div().px(14).pb(10).text_size(13.5).text_color(c.text).child(TextView.markdown(`fi-${key}`, intro).selectable(true))))
       .child(v_flex().mx(6).rounded(14).overflow_hidden().bg(c.field).children(findings.map(row)))
       .child(footer);
+  }
+
+  hoverButton(c, { id, icon, tip, isActive, onClick }) {
+    const isShown = this.hoveredId === id.item || isActive;
+    return div().id(`${id.kind}-${id.item}`).flex_none().w(24).h(24).rounded(12).flex().items_center().justify_center()
+      .cursor_pointer().opacity(isShown ? 1 : 0).hover((s) => s.bg(c.press)).tooltip(tip)
+      .on_click((_e, cx) => onClick(cx))
+      .child(svg(icon).size(13).text_color(isActive ? c.blue : c.meta));
+  }
+
+  copyButton(c, item) {
+    const isCopied = this.copiedId === item.id;
+    return this.hoverButton(c, { id: { kind: "copy", item: item.id }, icon: `mods/claude-chat/icons/${isCopied ? "check" : "copy"}.svg`,
+      tip: isCopied ? "Copied" : "Copy", isActive: isCopied, onClick: (cx) => {
+        cx.write_to_clipboard(splitMarkers(item.text).body.trim());
+        this.copiedId = item.id;
+        cx.notify();
+        cx.timer.after(COPIED_MS, (cx) => { if (this.copiedId === item.id) { this.copiedId = null; cx.notify(); } });
+      } });
+  }
+
+  pinButton(c, item) {
+    const isPinned = this.isItemPinned(item.id);
+    return this.hoverButton(c, { id: { kind: "pin", item: item.id }, icon: "mods/claude-chat/icons/pin.svg",
+      tip: isPinned ? "Unpin" : "Pin", isActive: isPinned && this.hoveredId === item.id, onClick: (cx) => this.togglePin(item.id, cx) });
   }
 
   explainButton(c, item) {
