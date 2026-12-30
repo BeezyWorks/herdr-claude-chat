@@ -35,6 +35,7 @@ export function addLines(transcript, lines) {
 }
 
 function addEntry(transcript, entry) {
+  if (entry.type === "custom-title" && entry.customTitle) transcript.customTitle = entry.customTitle;
   if (entry.type === "ai-title" && entry.aiTitle) transcript.title = entry.aiTitle;
   if ((entry.isSidechain && !transcript.isSidechainKept) || entry.isMeta || entry.isCompactSummary) return;
   if (entry.type === "queue-operation" && typeof entry.content === "string" && addAgentMessage(transcript, entry.content, entry)) return;

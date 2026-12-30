@@ -3,7 +3,7 @@
 // and sends what you type to it with `hc send`.
 
 import { View, div, image, svg } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, ScrollHandle, TextView } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { appHome, closeOverlay, openOverlay, props, theme, terminals, agents, panes, settings, shared, setShared, run, hc, exec, home, watchFolder, writeTextFile, readTextFile, checking, pickFiles } from "herdr";
 import * as fs from "fs/promises";
 import { loadCommands, matchCommands } from "./commands.js";
@@ -320,7 +320,46 @@ export default class ClaudeChat extends View {
   }
 
   topic() {
-    return this.transcript.title ?? this.agent()?.title ?? null;
+    return this.transcript.customTitle ?? this.transcript.title ?? this.agent()?.title ?? null;
+  }
+
+  titleField(c, model) {
+    if (this.isRenaming) {
+      return div().w_full().max_w(420).h(22).text_size(13).font_semibold().child(Input.new(this.titleInput));
+    }
+    return div().id("chat-title").min_w(0).truncate().text_size(13).font_semibold().text_color(c.text)
+      .cursor_pointer().tooltip("Rename this chat").hover((s) => s.text_color(c.blue))
+      .on_click((_e, cx) => this.startRename(cx))
+      .child(this.topic() ?? model.name);
+  }
+
+  startRename(cx) {
+    this.titleInput ??= InputState.new({ placeholder: "Name this chat" });
+    if (!this.isTitleInputWired) {
+      this.isTitleInputWired = true;
+      this.titleInput.on("submit", (_e, cx) => this.finishRename(this.titleInput.value(), cx));
+      this.titleInput.on("blur", (_e, cx) => { if (this.isRenaming) this.finishRename(null, cx); });
+    }
+    this.titleInput.set_value(this.topic() ?? "");
+    this.isRenaming = true;
+    cx.notify();
+    cx.timer.after(16, () => this.titleInput.focus());
+  }
+
+  // Claude Code's /rename appends the same "custom-title" entry, so the name also shows in its own resume list.
+  finishRename(value, cx) {
+    this.isRenaming = false;
+    const name = value?.trim();
+    cx.notify();
+    this.draft.focus();
+    if (!name || name === this.topic() || !this.path) return;
+    const sessionId = this.path.split("/").pop().replace(/\.jsonl$/, "");
+    const line = JSON.stringify({ type: "custom-title", customTitle: name, sessionId });
+    this.transcript.customTitle = name;
+    this.syncPaneName();
+    exec("/bin/sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "rename", line, this.path], { on: machineOf(this.terminal) || null, timeout: 15000 })
+      .then((result) => { if (result.code !== 0) throw new Error(result.stderr.trim() || `exit ${result.code}`); })
+      .catch((error) => { this.error = `Couldn't rename the chat: ${error.message ?? error}`; cx.notify(); });
   }
 
   syncPaneName() {
@@ -472,7 +511,8 @@ export default class ClaudeChat extends View {
     }[name];
     if (!spec) return div();
     const isDown = Boolean(this.isDropDown) && this.drop === name;
-    const card = v_flex().w_full().px(12).pt(12).pb(10).gap(8).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
+    // The backdrop sits under the card and hears the same click, which would close the sheet from inside it.
+    const card = v_flex().id("drop-card").on_click((_e, cx) => cx.stop_propagation()).w_full().px(12).pt(12).pb(10).gap(8).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
       .child(h_flex().px(6).items_center()
         .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child(spec.title))
         .child(div().text_size(11.5).text_color(c.meta).child(spec.note)))
@@ -1395,7 +1435,7 @@ export default class ClaudeChat extends View {
       .on_mouse_down("left", (e) => { if (e.bounds) this.headerBounds = e.bounds; })
       .child(avatar)
       .child(v_flex().flex_1().min_w(0)
-        .child(div().text_size(13).font_semibold().text_color(c.text).child(model.name))
+        .child(this.titleField(c, model))
         .child(where))
       .child(h_flex().id("usage-button").flex_none().gap(6).items_center().pl(8).rounded(16).cursor_pointer()
         .when(Boolean(this.isUsageOpen), (el) => el.bg(`${c.blue}26`))
