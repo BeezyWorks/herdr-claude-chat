@@ -34,6 +34,13 @@ const COMPUTER_COLORS_KEY = "zen.computerColors";
 const TAB_FOLDER_KEY = "tab.kinds";
 const FOLDERS_KEY = "zen.folders";
 const META_FOLDER_COLOR = "#6b7a2a";
+// Another Mac's window can open this chat on our session as "air/t12"; here that session is just "t12".
+const localAddress = (address) => {
+  if (!address?.includes("/")) return address ?? null;
+  const all = terminals();
+  const bare = address.split("/")[1];
+  return !all.some((t) => t.address === address) && all.some((t) => t.address === bare) ? bare : address;
+};
 const machineOf = (address) => (address?.includes("/") ? address.split("/")[0] : "");
 const tidyComputerName = (name) => name.trim().replace(/^.*[’']s\s+/, "");
 const modelOf = (id) => MODELS.find((m) => String(id ?? "").includes(m.key)) ?? UNKNOWN_MODEL;
@@ -133,7 +140,7 @@ const clock = (at) => {
 // Square on top so it hangs from the header; the bar mod rounds the bottom.
 export default class ClaudeChat extends View {
   init(_props, cx) {
-    this.terminal = props()?.terminal ?? null;
+    this.terminal = localAddress(props()?.terminal);
     this.pending = [];
     this.held = [];
     this.size = { width: 600, height: 800 };
@@ -413,6 +420,12 @@ export default class ClaudeChat extends View {
   }
 
   refresh(cx) {
+    const resolved = localAddress(this.terminal);
+    if (resolved !== this.terminal) {
+      this.terminal = resolved;
+      this.path = null;
+      this.setChatFlag("on");
+    }
     if (this.isLoading) {
       this.isStale = true;
       return;

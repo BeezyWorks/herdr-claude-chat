@@ -54,7 +54,11 @@ export default class AutoOpen extends View {
       const pane = allPanes.find((p) => p.terminal === terminal.address);
       if (!pane) continue;
       next[terminal.address] = Date.now();
-      if (allPanes.some((p) => p.tab === pane.tab && p.mod === "claude-chat")) continue;
+      // Another Mac may already have opened the chat in this tab; zooming is per window, so still zoom it here.
+      if (allPanes.some((p) => p.tab === pane.tab && p.mod === "claude-chat")) {
+        this.zooming.set(pane.tab, 0);
+        continue;
+      }
       run("pane.split", { direction: "right", pane: pane.pane, mod: "claude-chat", props: { terminal: terminal.address } });
       this.zooming.set(pane.tab, 0);
     }
