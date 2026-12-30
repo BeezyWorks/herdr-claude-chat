@@ -140,6 +140,7 @@ const DELIVERY_WAIT_MS = 20000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
 const FINDINGS_CARD_WIDTH = 520;
+const QUESTIONS_SHEET_SHARE = 0.78;
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
 // Claude Code's own /btw panel: closing it never loses anything, so it is always safe to Esc.
@@ -449,7 +450,7 @@ export default class ClaudeChat extends View {
     const name = this.dropShown;
     const spec = {
       links: { title: "Pull requests and links", height: 380, body: () => this.linksCard(c), note: "" },
-      questions: { title: "Waiting on you", height: 460, body: () => this.questionsList(c), note: `${this.waitingQuestions().length}` },
+      questions: { title: "Waiting on you", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)), body: () => this.questionsList(c), note: `${this.waitingQuestions().length}` },
       pins: { title: "Pinned", height: PINS_SHEET_HEIGHT, body: () => this.pinsList(c), note: `${this.pins().length}` },
     }[name];
     if (!spec) return div();
@@ -1741,8 +1742,10 @@ export default class ClaudeChat extends View {
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
 
-  findingsPicks(item, findings, question) {
-    if (question?.answer) return pickedNumbers(splitReply(question.answer.text).body);
+  // Picks sent with the card's button start with its action label; any other reply leaves the suggested ticks as they were.
+  findingsPicks(item, findings, question, action) {
+    const answer = question?.answer ? splitReply(question.answer.text).body.trim() : null;
+    if (answer?.startsWith(`${action}:`)) return pickedNumbers(answer);
     this.picks ??= new Map();
     if (!this.picks.has(item.id)) this.picks.set(item.id, new Set(findings.filter((f) => f.isSuggested).map((f) => f.number)));
     return this.picks.get(item.id);
@@ -1759,7 +1762,10 @@ export default class ClaudeChat extends View {
   findingsCard(c, item, { title, body, options, question, isInSheet }) {
     const { intro, findings } = parseFindings(body);
     const isAnswered = Boolean(question?.isAnswered);
-    const picks = this.findingsPicks(item, findings, question);
+    const [action = "Go ahead with these", ...others] = options;
+    const answerBody = question?.answer ? splitReply(question.answer.text).body.trim() : null;
+    const isPickedByButton = Boolean(answerBody?.startsWith(`${action}:`));
+    const picks = this.findingsPicks(item, findings, question, action);
     const key = isInSheet ? `sheet-${item.id}` : item.id;
     const count = findings.filter((f) => picks.has(f.number)).length;
     const tagColor = (tag) => ({ [TagTone.Seen]: c.green, [TagTone.Code]: c.amber, [TagTone.Plain]: c.faint })[tagTone(tag)];
@@ -1784,22 +1790,21 @@ export default class ClaudeChat extends View {
       const preview = finding.fix || finding.wrong;
       return v_flex().w_full()
         .when(index > 0, (el) => el.child(div().ml(50).h(1).bg(c.hairline)))
-        .child(h_flex().w_full().gap(14).items_start().pl(14).pr(12).py(10)
+        .child(h_flex().w_full().gap(14).items_start().pl(14).pr(12).py(isInSheet && !isOpen ? 8 : 10)
           .child(tick(finding))
           .child(v_flex().id(`row-open-${key}-${finding.number}`).flex_1().min_w(0).gap(3)
             .when(hasDetail, (el) => el.cursor_pointer().on_click((_e, cx) => this.toggle(rowId, cx)))
             .child(h_flex().gap(8).items_center()
               .child(div().flex_1().min_w(0).text_size(14).font_medium().text_color(isAnswered && !picks.has(finding.number) ? c.meta : c.text).child(finding.title))
               .when(hasDetail, (el) => el.child(svg(`mods/claude-chat/icons/chevron-${isOpen ? "down" : "right"}.svg`).flex_none().size(13).text_color(c.faint))))
-            .when(!isOpen && Boolean(preview), (el) => el.child(div().min_w(0).truncate().text_size(12.5).text_color(c.meta).child(preview)))
-            .when(finding.tags.length > 0, (el) => el.child(tagLine(finding)))
+            .when(!isInSheet && !isOpen && Boolean(preview), (el) => el.child(div().min_w(0).truncate().text_size(12.5).text_color(c.meta).child(preview)))
+            .when(!isInSheet && finding.tags.length > 0, (el) => el.child(tagLine(finding)))
             .when(isOpen, (el) => el.child(v_flex().gap(10).pt(6)
               .when(Boolean(finding.wrong), (el) => el.child(section("What's wrong", finding.wrong)))
               .when(Boolean(finding.fix), (el) => el.child(section("What I'd do", finding.fix)))
               .when(finding.extra.length > 0, (el) => el.child(div().text_size(13.5).text_color(c.text)
                 .child(TextView.markdown(`fx-${key}-${finding.number}`, finding.extra.join("\n")))))))));
     };
-    const [action = "Go ahead with these", ...others] = options;
     const verb = /\s+these$/i.test(action) ? action.replace(/\s+these$/i, "") : null;
     const actionLabel = verb ? `${verb} ${count} ${count === 1 ? "Item" : "Items"}` : `${action} (${count})`;
     const textButton = (id, label, onClick) => div().id(id).px(6).py(2).rounded(6).text_size(13).text_color(c.blue)
@@ -1807,7 +1812,7 @@ export default class ClaudeChat extends View {
     const footer = isAnswered
       ? h_flex().justify_center().gap(6).items_center().py(10)
         .child(svg("mods/claude-chat/icons/check.svg").size(12).text_color(c.green))
-        .child(div().text_size(12.5).text_color(c.meta).child(question?.answer ? `Sent · ${count} of ${findings.length} picked` : "Answered"))
+        .child(div().text_size(12.5).text_color(c.meta).child(isPickedByButton ? `Sent · ${count} of ${findings.length} picked` : question?.answer ? "You replied" : "Answered"))
       : v_flex().gap(4).px(8).pt(8).pb(6)
         .child(div().id(`card-go-${key}`).w_full().h(40).rounded(12).flex().items_center().justify_center()
           .text_size(14).font_semibold().bg(count > 0 ? c.blue : c.press).text_color(count > 0 ? MESSAGE_TEXT : c.meta)
@@ -1816,14 +1821,15 @@ export default class ClaudeChat extends View {
           .child(actionLabel))
         .child(h_flex().justify_center().gap(14)
           .children(others.map((label, index) => textButton(`card-opt-${key}-${index}`, label, (cx) => this.answer(item, label, cx))))
-          .child(textButton(`card-own-${key}`, "Something else…", (cx) => this.customAnswer(item, cx))));
+          .child(textButton(`card-own-${key}`, "Something else…", (cx) => this.customAnswer(item, cx)))
+          .when(Boolean(isInSheet), (el) => el.child(textButton(`card-done-${key}`, "Mark answered", (cx) => this.dismissQuestion(item.id, cx)))));
     return (isInSheet ? v_flex().w_full() : v_flex().w(Math.min(this.bubbleWidth(), FINDINGS_CARD_WIDTH))).rounded(20).overflow_hidden().bg(c.theirs)
       .child(h_flex().gap(10).items_center().px(14).pt(12).pb(intro ? 6 : 10)
         .child(div().flex_none().size(30).rounded(15).bg(c.blue).flex().items_center().justify_center()
           .child(svg("mods/claude-chat/icons/list-checks.svg").size(16).text_color(MESSAGE_TEXT)))
         .child(v_flex().min_w(0)
           .child(div().text_size(15).font_semibold().text_color(c.text).child(title))
-          .child(div().text_size(12).text_color(c.meta).child(isAnswered ? `${findings.length} items` : `${count} of ${findings.length} selected`))))
+          .child(div().text_size(12).text_color(c.meta).child([isAnswered ? `${findings.length} items` : `${count} of ${findings.length} selected`, isInSheet ? clock(item.at) : null].filter(Boolean).join(" · ")))))
       .when(Boolean(intro), (el) => el.child(div().px(14).pb(10).text_size(13.5).text_color(c.text).child(TextView.markdown(`fi-${key}`, intro).selectable(true))))
       .child(v_flex().mx(6).rounded(14).overflow_hidden().bg(c.field).children(findings.map(row)))
       .child(footer);
@@ -1888,11 +1894,19 @@ export default class ClaudeChat extends View {
     return this.answers;
   }
 
+  // Reposting a findings card with the same title replaces the older one.
+  isCardSuperseded(item) {
+    const title = splitMarkers(item.text).card;
+    if (!title) return false;
+    const items = this.transcript.items;
+    return items.slice(items.indexOf(item) + 1).some((i) => i.kind === ItemKind.Bubble && splitMarkers(i.text).card === title);
+  }
+
   questionState(item) {
     const snippet = snippetOf(item.text);
     const { options } = splitMarkers(item.text);
     const answer = this.answerIndex().answerOf.get(item.id) ?? null;
-    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id);
+    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id) || this.isCardSuperseded(item);
     return { isAnswered: Boolean(answer) || isDismissed, answer, snippet, options };
   }
 
@@ -1947,14 +1961,15 @@ export default class ClaudeChat extends View {
   }
 
   questionsList(c) {
-    const card = (q) => v_flex().id(`q-${q.item.id}`).gap(8).px(12).py(10).rounded(14).bg(c.theirs).border_1().border_color(`${c.blue}55`)
+    const card = (q) => q.card
+      ? div().id(`q-${q.item.id}`).child(this.findingsCard(c, q.item, { title: q.card, body: q.body, options: q.options, question: q, isInSheet: true }))
+      : v_flex().id(`q-${q.item.id}`).gap(8).px(12).py(10).rounded(14).bg(c.theirs).border_1().border_color(`${c.blue}55`)
       .child(h_flex().gap(6).items_center()
         .child(svg("mods/claude-chat/icons/question.svg").size(12).text_color(c.blue))
         .child(div().flex_1().text_size(10.5).font_semibold().text_color(c.blue).child("WAITING ON YOU"))
         .child(div().text_size(10.5).text_color(c.meta).child(clock(q.item.at))))
-      .when(Boolean(q.card), (el) => el.child(this.findingsCard(c, q.item, { title: q.card, body: q.body, options: q.options, question: q, isInSheet: true })))
-      .when(!q.card, (el) => el.child(TextView.markdown(`q-md-${q.item.id}`, q.body).selectable(true))
-        .child(this.optionButtons(c, q.item, q.options, false)))
+      .child(TextView.markdown(`q-md-${q.item.id}`, q.body).selectable(true))
+      .child(this.optionButtons(c, q.item, q.options, false))
       .child(h_flex().gap(4).text_size(11.5)
         .child(this.link(c, `q-done-${q.item.id}`, "Mark answered", (cx) => this.dismissQuestion(q.item.id, cx), c.meta)));
     const waiting = this.waitingQuestions();
