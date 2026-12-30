@@ -70,7 +70,7 @@ const PR_STATE_COLORS = {
   [PrState.Merged]: "#AF52DE", [PrState.Closed]: "#8E8E93", [PrState.Draft]: "#8E8E93", [PrState.Conflicts]: "#FF3B30",
   [PrState.Approved]: "#34C759", [PrState.ChangesRequested]: "#FF9F0A", [PrState.InReview]: "#0A84FF",
 };
-const REMOTE_CHUNK_LINES = 400;
+const CHUNK_LINES = 400;
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
@@ -86,10 +86,10 @@ const RAIL_HEADER_HEIGHT = 56;
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
-const MARKER_LINE = /^> (↩|❗|📌|📋|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
+const MARKER_LINE = /^> (↩|❗|📌|📋|☑|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
 const OPTION_LINE = /^> → ([^\n]+)\n?/gm;
 const splitMarkers = (text) => {
-  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null };
+  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null, updates: [] };
   const lead = [];
   let body = text;
   for (let match = body.match(MARKER_LINE); match; match = body.match(MARKER_LINE)) {
@@ -97,6 +97,7 @@ const splitMarkers = (text) => {
     if (match[1] === "❗") marks.isImportant = true;
     if (match[1] === "📌") marks.pin = match[2].trim() || "Pinned";
     if (match[1] === "❓") marks.isQuestion = true;
+    if (match[1] === "☑") marks.updates = [...marks.updates, ...parseUpdates(match[2])];
     if (match[1] === "📋") {
       marks.card = match[2].trim() || "Findings";
       marks.pin = marks.pin ?? marks.card;
@@ -115,6 +116,12 @@ const splitMarkers = (text) => {
   return { ...marks, options: [...marks.options, ...trailing], body: [...lead, rest].filter(Boolean).join("\n") };
 };
 const splitReply = splitMarkers;
+// "> ☑ 2 done", "> ☑ 3 working", "> ☑ 5 skipped: <why>": progress on the latest findings card.
+const UPDATE_TEXT = /^(\d+)\s+(done|working|skipped)\b:?\s*(.*)$/i;
+function parseUpdates(text) {
+  const match = text.trim().match(UPDATE_TEXT);
+  return match ? [{ number: Number(match[1]), status: match[2].toLowerCase(), note: match[3].trim() }] : [];
+}
 const pinsHiddenKey = (terminal) => `claude-chat.pins-hidden.${terminal}`;
 const OPEN_SHEET_KEY = "claude-chat.open-sheet";
 const PINS_SHEET_HEIGHT = 440;
@@ -141,6 +148,7 @@ const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
 const FINDINGS_CARD_WIDTH = 520;
 const QUESTIONS_SHEET_SHARE = 0.78;
+const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
 // Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
 // (/usage, /config…) is open and anything pasted lands in that screen instead.
 // Claude Code's own /btw panel: closing it never loses anything, so it is always safe to Esc.
@@ -469,36 +477,33 @@ export default class ClaudeChat extends View {
     return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
   }
 
-  // Complete lines not yet parsed. A remote session's transcript is on its machine, so only the new tail comes over.
+  // Complete lines not yet parsed. A remote session's transcript is on its machine.
   async readNewLines(path) {
-    const machine = machineOf(this.terminal);
-    if (!machine) {
-      const text = await fs.readFile(path, "utf8");
-      return text.split("\n").slice(0, -1).slice(this.transcript.lineCount);
-    }
+    // A long session's transcript passes fs.readFile's 64 MB limit, so even a local one is read in pieces, only its new lines.
+    const machine = machineOf(this.terminal) || null;
     const collected = [];
     for (;;) {
-      const lines = await this.readRemoteChunk(machine, path, REMOTE_CHUNK_LINES);
+      const lines = await this.readChunk(machine, path, CHUNK_LINES);
       collected.push(...lines);
-      this.remoteLines += lines.length;
-      if (lines.length < REMOTE_CHUNK_LINES) return collected;
+      this.linesRead += lines.length;
+      if (lines.length < CHUNK_LINES) return collected;
     }
   }
 
   // hc exec keeps only the first 8 MB of output, so a long transcript comes over in pieces, smaller ones if a piece is cut.
-  async readRemoteChunk(machine, path, count) {
+  async readChunk(machine, path, count) {
     const script = 'tail -n "+$1" "$2" | head -n "$3"';
-    const args = ["-c", script, "chunk", String(this.remoteLines + 1), path, String(count)];
+    const args = ["-c", script, "chunk", String(this.linesRead + 1), path, String(count)];
     const result = await exec("/bin/sh", args, { on: machine, timeout: 30000 }).catch((error) => ({ error }));
     if (result.code && result.code !== 0) throw new Error(result.stderr.trim() || `tail exited ${result.code}`);
     const isCut = Boolean(result.error) || /output cut/.test(result.stderr);
     if (isCut && count > 1) {
       const half = Math.floor(count / 2);
-      const first = await this.readRemoteChunk(machine, path, half);
+      const first = await this.readChunk(machine, path, half);
       if (first.length < half) return first;
-      this.remoteLines += first.length;
-      const rest = await this.readRemoteChunk(machine, path, count - half);
-      this.remoteLines -= first.length;
+      this.linesRead += first.length;
+      const rest = await this.readChunk(machine, path, count - half);
+      this.linesRead -= first.length;
       return [...first, ...rest];
     }
     if (isCut) throw result.error ?? new Error("a transcript line is larger than 8 MB");
@@ -525,7 +530,7 @@ export default class ClaudeChat extends View {
     if (path !== this.path) {
       this.path = path;
       this.transcript = emptyTranscript();
-      this.remoteLines = 0;
+      this.linesRead = 0;
       if (!machineOf(this.terminal)) this.watch(cx, path);
     }
     this.isLoading = true;
@@ -1102,7 +1107,7 @@ export default class ClaudeChat extends View {
   initHelper(cx) {
     this.helper = props().helper;
     this.transcript = emptyTranscript({ isSidechainKept: true });
-    this.remoteLines = 0;
+    this.linesRead = 0;
     this.expanded = new Set();
     this.imageSizes = new Map();
     this.firstShown = 0;
@@ -1712,6 +1717,8 @@ export default class ClaudeChat extends View {
     const model = modelOf(item.model);
     const { quote, body, isImportant, pin, isQuestion, options, isProgress, isDone, isAside } = splitMarkers(item.text);
     if (isProgress && this.isSuperseded(item)) return this.foldedProgress(c, item, body);
+    const { updates } = splitMarkers(item.text);
+    if (updates.length > 0 && !body) return this.updateLine(c, item, updates);
     const question = isQuestion ? this.questionState(item) : null;
     const card = splitMarkers(item.text).card;
     const bubble = card ? this.findingsCard(c, item, { title: card, body, options, question })
@@ -1743,6 +1750,29 @@ export default class ClaudeChat extends View {
   }
 
   // Picks sent with the card's button start with its action label; any other reply leaves the suggested ticks as they were.
+  // Updates after a card, up to the next card, belong to it; the latest update for a row wins.
+  cardStatuses(item) {
+    const items = this.transcript.items;
+    const statuses = new Map();
+    for (const next of items.slice(items.indexOf(item) + 1)) {
+      if (next.kind !== ItemKind.Bubble) continue;
+      const marks = splitMarkers(next.text);
+      if (marks.card) break;
+      marks.updates.forEach((u) => statuses.set(u.number, u));
+    }
+    return statuses;
+  }
+
+  updateLine(c, item, updates) {
+    const card = [...this.transcript.items.slice(0, this.transcript.items.indexOf(item))].reverse()
+      .find((i) => i.kind === ItemKind.Bubble && splitMarkers(i.text).card);
+    const titles = card ? new Map(parseFindings(splitMarkers(card.text).body).findings.map((f) => [f.number, f.title])) : new Map();
+    const text = updates.map((u) => `${titles.get(u.number) ?? `#${u.number}`}: ${STATUS_LABELS[u.status]}${u.note ? ` (${u.note})` : ""}`).join(" · ");
+    return h_flex().id(`row-${item.id}`).w_full().pl(12).pt(2).gap(5).items_center()
+      .child(svg("mods/claude-chat/icons/list-checks.svg").size(11).text_color(c.faint))
+      .child(div().max_w(this.bubbleWidth()).truncate().text_size(11).text_color(c.meta).child(text));
+  }
+
   findingsPicks(item, findings, question, action) {
     const answer = question?.answer ? splitReply(question.answer.text).body.trim() : null;
     if (answer?.startsWith(`${action}:`)) return pickedNumbers(answer);
@@ -1766,6 +1796,13 @@ export default class ClaudeChat extends View {
     const answerBody = question?.answer ? splitReply(question.answer.text).body.trim() : null;
     const isPickedByButton = Boolean(answerBody?.startsWith(`${action}:`));
     const picks = this.findingsPicks(item, findings, question, action);
+    const statuses = this.cardStatuses(item);
+    const doneCount = [...statuses.values()].filter((u) => u.status === "done").length;
+    const statusColor = { done: c.green, working: c.blue, skipped: c.meta };
+    const statusBadge = (u) => h_flex().flex_none().gap(4).items_center()
+      .when(u.status === "done", (el) => el.child(svg("mods/claude-chat/icons/check.svg").size(11).text_color(c.green)))
+      .when(u.status === "working", (el) => el.child(div().size(7).rounded(4).bg(c.blue)))
+      .child(div().text_size(11.5).font_medium().text_color(statusColor[u.status]).child(STATUS_LABELS[u.status]));
     const key = isInSheet ? `sheet-${item.id}` : item.id;
     const count = findings.filter((f) => picks.has(f.number)).length;
     const tagColor = (tag) => ({ [TagTone.Seen]: c.green, [TagTone.Code]: c.amber, [TagTone.Plain]: c.faint })[tagTone(tag)];
@@ -1795,8 +1832,11 @@ export default class ClaudeChat extends View {
           .child(v_flex().id(`row-open-${key}-${finding.number}`).flex_1().min_w(0).gap(3)
             .when(hasDetail, (el) => el.cursor_pointer().on_click((_e, cx) => this.toggle(rowId, cx)))
             .child(h_flex().gap(8).items_center()
-              .child(div().flex_1().min_w(0).text_size(14).font_medium().text_color(isAnswered && !picks.has(finding.number) ? c.meta : c.text).child(finding.title))
+              .child(div().flex_1().min_w(0).text_size(14).font_medium().text_color(isAnswered && !picks.has(finding.number) ? c.meta : c.text)
+                .when(statuses.get(finding.number)?.status === "done", (el) => el.line_through()).child(finding.title))
+              .when(statuses.has(finding.number), (el) => el.child(statusBadge(statuses.get(finding.number))))
               .when(hasDetail, (el) => el.child(svg(`mods/claude-chat/icons/chevron-${isOpen ? "down" : "right"}.svg`).flex_none().size(13).text_color(c.faint))))
+            .when(Boolean(statuses.get(finding.number)?.note), (el) => el.child(div().text_size(12.5).text_color(c.meta).child(statuses.get(finding.number).note)))
             .when(!isInSheet && !isOpen && Boolean(preview), (el) => el.child(div().min_w(0).truncate().text_size(12.5).text_color(c.meta).child(preview)))
             .when(!isInSheet && finding.tags.length > 0, (el) => el.child(tagLine(finding)))
             .when(isOpen, (el) => el.child(v_flex().gap(10).pt(6)
@@ -1829,7 +1869,7 @@ export default class ClaudeChat extends View {
           .child(svg("mods/claude-chat/icons/list-checks.svg").size(16).text_color(MESSAGE_TEXT)))
         .child(v_flex().min_w(0)
           .child(div().text_size(15).font_semibold().text_color(c.text).child(title))
-          .child(div().text_size(12).text_color(c.meta).child([isAnswered ? `${findings.length} items` : `${count} of ${findings.length} selected`, isInSheet ? clock(item.at) : null].filter(Boolean).join(" · ")))))
+          .child(div().text_size(12).text_color(c.meta).child([statuses.size > 0 ? `${doneCount} of ${count || findings.length} done` : isAnswered ? `${findings.length} items` : `${count} of ${findings.length} selected`, isInSheet ? clock(item.at) : null].filter(Boolean).join(" · ")))))
       .when(Boolean(intro), (el) => el.child(div().px(14).pb(10).text_size(13.5).text_color(c.text).child(TextView.markdown(`fi-${key}`, intro).selectable(true))))
       .child(v_flex().mx(6).rounded(14).overflow_hidden().bg(c.field).children(findings.map(row)))
       .child(footer);
