@@ -1,6 +1,8 @@
 // Turns a Claude Code transcript (JSONL) into chat items, a line at a time.
 
 const MAX_OUTPUT_CHARS = 8000;
+// Claude Code's auto-mode check asking for the same call again: the call is retried, so nothing went wrong.
+const HARNESS_RETRY = /^This is not a judgement against/;
 const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
 // Claude Code records a long or multi-line message sent from the chat as pasted content; show what was typed.
 const PASTED = /<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g;
@@ -131,7 +133,7 @@ function attachResult(transcript, block) {
   if (!step) return;
   const text = blocksOf(block.content).map((b) => (b.type === "text" ? b.text : `[${b.type}]`)).join("\n");
   step.output = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n… (${text.length - MAX_OUTPUT_CHARS} more characters)` : text;
-  step.isError = Boolean(block.is_error);
+  step.isError = Boolean(block.is_error) && !HARNESS_RETRY.test(text);
 }
 
 const baseName = (path) => String(path ?? "").split("/").pop();
