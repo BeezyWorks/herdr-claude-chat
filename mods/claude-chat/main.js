@@ -68,6 +68,7 @@ const PR_STATE_COLORS = {
   [PrState.Merged]: "#AF52DE", [PrState.Closed]: "#8E8E93", [PrState.Draft]: "#8E8E93", [PrState.Conflicts]: "#FF3B30",
   [PrState.Approved]: "#34C759", [PrState.ChangesRequested]: "#FF9F0A", [PrState.InReview]: "#0A84FF",
 };
+const REMOTE_CHUNK_LINES = 400;
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
@@ -461,11 +462,33 @@ export default class ClaudeChat extends View {
       const text = await fs.readFile(path, "utf8");
       return text.split("\n").slice(0, -1).slice(this.transcript.lineCount);
     }
-    const result = await exec("tail", ["-n", `+${this.remoteLines + 1}`, path], { on: machine, timeout: 30000 });
-    if (result.code !== 0) throw new Error(result.stderr.trim() || `tail exited ${result.code}`);
-    const lines = result.stdout.split("\n").slice(0, -1);
-    this.remoteLines += lines.length;
-    return lines;
+    const collected = [];
+    for (;;) {
+      const lines = await this.readRemoteChunk(machine, path, REMOTE_CHUNK_LINES);
+      collected.push(...lines);
+      this.remoteLines += lines.length;
+      if (lines.length < REMOTE_CHUNK_LINES) return collected;
+    }
+  }
+
+  // hc exec keeps only the first 8 MB of output, so a long transcript comes over in pieces, smaller ones if a piece is cut.
+  async readRemoteChunk(machine, path, count) {
+    const script = 'tail -n "+$1" "$2" | head -n "$3"';
+    const args = ["-c", script, "chunk", String(this.remoteLines + 1), path, String(count)];
+    const result = await exec("/bin/sh", args, { on: machine, timeout: 30000 }).catch((error) => ({ error }));
+    if (result.code && result.code !== 0) throw new Error(result.stderr.trim() || `tail exited ${result.code}`);
+    const isCut = Boolean(result.error) || /output cut/.test(result.stderr);
+    if (isCut && count > 1) {
+      const half = Math.floor(count / 2);
+      const first = await this.readRemoteChunk(machine, path, half);
+      if (first.length < half) return first;
+      this.remoteLines += first.length;
+      const rest = await this.readRemoteChunk(machine, path, count - half);
+      this.remoteLines -= first.length;
+      return [...first, ...rest];
+    }
+    if (isCut) throw result.error ?? new Error("a transcript line is larger than 8 MB");
+    return result.stdout.split("\n").slice(0, -1);
   }
 
   refresh(cx) {
