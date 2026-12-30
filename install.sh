@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs the Claude chat panel into the Herdr desktop app on this Mac. Safe to run again (after a git pull, say).
-#   1. Links the mods into Herdr, so a git pull updates them in place.
+#   1. Copies the mods into Herdr.
 #   2. Copies the Messages themes.
 #   3. Installs jq, plus ffmpeg and whisper.cpp for voice input, with Homebrew.
 #   4. Adds the hooks and status line to ~/.claude/settings.json (backed up first).
@@ -12,16 +12,16 @@ SETTINGS="$HOME/.claude/settings.json"
 [ -d "$HERDR" ] || { echo "No Herdr app folder at $HERDR. Install and open Herdr first." >&2; exit 1; }
 
 mkdir -p "$HERDR/mods" "$HERDR/themes"
+# Copied, not linked: Herdr doesn't notice edits behind a symlinked mod folder. Run this again after a git pull.
 for mod in "$REPO"/mods/*/; do
   name=$(basename "$mod")
   target="$HERDR/mods/$name"
-  if [ -e "$target" ] && [ ! -L "$target" ]; then
-    mv "$target" "$target.backup-$(date +%s)" && echo "Backed up your existing $name mod."
-  fi
-  ln -sfn "${mod%/}" "$target"
+  [ -L "$target" ] && rm "$target"
+  mkdir -p "$target"
+  rsync -a --delete --exclude '*.d.ts' --exclude jsconfig.json "$mod" "$target/"
 done
 cp "$REPO"/themes/*.json "$HERDR/themes/"
-echo "Linked the mods and copied the themes."
+echo "Copied the mods and themes into Herdr."
 
 if command -v brew >/dev/null; then
   for formula in jq ffmpeg whisper-cpp; do

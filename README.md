@@ -27,16 +27,26 @@ The first time you use the mic, macOS asks to let Herdr use the microphone. The 
 
 ## What install.sh changes
 
-- It links `mods/*` into `~/.config/herdr-app/mods` and copies `themes/*` into `~/.config/herdr-app/themes`.
+- It copies `mods/*` into `~/.config/herdr-app/mods` and copies `themes/*` into `~/.config/herdr-app/themes`.
 - It adds three hooks to `~/.claude/settings.json`, which it backs up first:
   - `label-transcript.sh` tells the panel where the transcript is, and while the chat is open it asks Claude to write in chat style.
   - `open-chat.sh` opens new sessions in the chat.
   - `usage-capture.sh` is the status line. It saves the usage numbers for the rings. If you already have a status line, it's left alone.
 
-To remove everything, delete those hook entries and the `claude-chat*` links in `~/.config/herdr-app/mods`.
+To remove everything, delete those hook entries and the `claude-chat*` folders in `~/.config/herdr-app/mods`.
+
+## Sessions on other machines
+
+Herdr can run Claude on another machine and show it in your window. A hook on that machine can't open panes in your window, so it only marks the session.
+`claude-chat-auto` is a tiny mod that opens the chat for marked sessions from your side. To use it, add it to your layout as a 1px block, for example next to another block in a column:
+
+```json
+{ "type": "block", "size": { "px": 1 }, "resizable": false, "content": { "mod": "claude-chat-auto" } }
+```
+
+Without it, local sessions still open as chats.
 
 ## Other machines
 
 The chat panel runs on the Mac you're sitting at, even when the Claude session is on a remote machine. So voice always uses your local mic.
 The hooks have to be on the machine where Claude runs, so run `install.sh` there too.
-Opening new sessions straight into the chat only works for local sessions.
