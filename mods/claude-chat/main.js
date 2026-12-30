@@ -49,7 +49,11 @@ const PR_STATE_COLORS = {
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
-const SUGGESTION_LIMIT = 7;
+const SUGGESTION_LIMIT = 60;
+const SUGGESTION_LIST_HEIGHT = 300;
+const PICKER_CONTEXT = "ClaudeChatPicker";
+const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
+const COPIED_MS = 1500;
 const HEADER_HEIGHT = 48;
 const SHEET_SHARE = 0.62;
 const SHEET_MS = 240;
@@ -78,12 +82,12 @@ const quotePath = (path) => (/[\s'"]/.test(path) ? `"${path.replace(/"/g, '\\"')
 const PALETTE = {
   light: {
     canvas: "#FFFFFF", header: "#F7F7F9", hairline: "#E5E5EA", text: "#1C1C1E", meta: "#8E8E93", faint: "#C7C7CC",
-    theirs: "#E9E9EB", blue: "#1F8AFF", teal: "#30B0C7", blueRing: "#9CC8FF", field: "#FFFFFF", fieldBorder: "#D1D1D6",
+    theirs: "#E9E9EB", blue: "#1F8AFF", teal: "#30B0C7", purple: "#AF52DE", blueRing: "#9CC8FF", field: "#FFFFFF", fieldBorder: "#D1D1D6",
     press: "#EFEFF4", ringTrack: "#D1D1D6", code: "#F2F2F7", avatar: "#E9E9EB", red: "#E5484D", amber: "#FF9F0A", amberWash: "#FFF4E0",
   },
   dark: {
     canvas: "#000000", header: "#161618", hairline: "#2C2C2E", text: "#F2F2F7", meta: "#8E8E93", faint: "#48484A",
-    theirs: "#262628", blue: "#0A84FF", teal: "#40C8E0", blueRing: "#0A5BB8", field: "#1C1C1E", fieldBorder: "#3A3A3C",
+    theirs: "#262628", blue: "#0A84FF", teal: "#40C8E0", purple: "#BF5AF2", blueRing: "#0A5BB8", field: "#1C1C1E", fieldBorder: "#3A3A3C",
     press: "#1C1C1E", ringTrack: "#3A3A3C", code: "#1C1C1E", avatar: "#2C2C2E", red: "#FF6961", amber: "#FF9F0A", amberWash: "#33270F",
   },
 };
@@ -124,6 +128,13 @@ export default class ClaudeChat extends View {
     this.scroll = ScrollHandle.new();
     this.draft = TextareaState.new({ placeholder: "Message" });
     this.draft.set_auto_grow(1, 8);
+    this.suggestionScroll = ScrollHandle.new();
+    // The message box binds ↑/↓ itself, so the picker's keys are bound where the box sits inside it, which wins.
+    cx.bind_keys([
+      { keystroke: "up", action: "claude-chat-picker-up", context: `${PICKER_CONTEXT} > Input` },
+      { keystroke: "down", action: "claude-chat-picker-down", context: `${PICKER_CONTEXT} > Input` },
+      { keystroke: "escape", action: "claude-chat-picker-close", context: `${PICKER_CONTEXT} > Input` },
+    ]);
     this.savedDraft = shared(this.draftKey()) ?? "";
     if (this.savedDraft) {
       this.draft.set_value(this.savedDraft);
@@ -404,6 +415,14 @@ export default class ClaudeChat extends View {
     const viewport = this.scroll.viewport_size();
     const content = this.scroll.content_size();
     return content.height === 0 || offset.y + viewport.height >= content.height - 40;
+  }
+
+  moveSuggestion(step, cx) {
+    const count = this.suggestions?.length ?? 0;
+    if (count === 0) return;
+    this.suggestionIndex = ((this.suggestionIndex ?? 0) + step + count) % count;
+    this.suggestionScroll.scroll_to_item(this.suggestionIndex);
+    cx.notify();
   }
 
   runCommand(text, cx) {
@@ -929,15 +948,15 @@ export default class ClaudeChat extends View {
         .child(div().text_size(11).text_color(c.meta).child(resets(window.resetsAt)));
     };
     const contextPercent = usage?.contextSize ? Math.round((usage.contextTokens / usage.contextSize) * 100) : null;
-    const compactButton = div().id("compact").flex_none().px(10).py(3).rounded(10).bg(c.blue).text_color(MESSAGE_TEXT)
-      .text_size(11.5).font_medium().cursor_pointer().hover((s) => s.opacity(0.85))
+    const compactButton = div().id("compact").flex_none().px(10).py(3).rounded(10).bg(c.press).text_color(c.blue)
+      .text_size(12).font_medium().cursor_pointer().hover((s) => s.bg(c.hairline))
       .on_click((_e, cx) => this.runCommand("/compact", cx)).child("Compact");
     const contextRow = contextPercent === null ? null : v_flex().gap(5)
       .child(h_flex().items_center().gap(6)
-        .child(div().text_size(17).font_semibold().text_color(levelColor(contextPercent, c, c.text)).child(`${contextPercent}%`))
-        .child(div().flex_1().text_size(13).font_medium().text_color(c.text).child("Context used"))
+        .child(div().text_size(17).font_semibold().text_color(levelColor(contextPercent, c, c.purple)).child(`${contextPercent}%`))
+        .child(div().flex_1().text_size(13).font_medium().text_color(c.text).child("of the context window"))
         .child(compactButton))
-      .child(bar(contextPercent, levelColor(contextPercent, c, c.meta)))
+      .child(bar(contextPercent, levelColor(contextPercent, c, c.purple)))
       .child(div().text_size(11).text_color(c.meta)
         .child(`${tokens(usage.contextTokens)} of ${tokens(usage.contextSize)} tokens. Compacting summarizes the chat so far to free it up.`));
     const footnote = (label, value) => v_flex().flex_1().px(12).py(9).rounded(12).bg(c.canvas)
@@ -1112,6 +1131,22 @@ export default class ClaudeChat extends View {
       .child(image(size.shown).w(width).h((width * size.height) / size.width));
   }
 
+  copyButton(c, item) {
+    const isCopied = this.copiedId === item.id;
+    const code = [...item.text.matchAll(CODE_FENCE)].map((m) => m[1].replace(/\n$/, "")).join("\n\n");
+    return h_flex().id(`copy-${item.id}`).absolute().top(6).right(6).gap(4).items_center().px(7).py(3).rounded(8)
+      .bg(c.canvas).border_1().border_color(c.hairline).cursor_pointer().hover((s) => s.bg(c.press))
+      .tooltip("Copy the code")
+      .on_click((_e, cx) => {
+        cx.write_to_clipboard(code);
+        this.copiedId = item.id;
+        cx.notify();
+        cx.timer.after(COPIED_MS, (cx) => { if (this.copiedId === item.id) { this.copiedId = null; cx.notify(); } });
+      })
+      .child(svg(`mods/claude-chat/icons/${isCopied ? "check" : "copy"}.svg`).size(12).text_color(isCopied ? c.teal : c.meta))
+      .child(div().text_size(11).text_color(isCopied ? c.teal : c.meta).child(isCopied ? "Copied" : "Copy"));
+  }
+
   theirs(c, item, previous, next) {
     const startsRun = !this.isOurs(previous);
     const isFirstBubble = previous?.kind !== ItemKind.Bubble;
@@ -1120,10 +1155,11 @@ export default class ClaudeChat extends View {
     return v_flex().w_full().items_start().pt(isFirstBubble ? (startsRun ? 12 : 6) : 2)
       .when(startsRun, (el) => el.child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name)))
       .child(IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
-        : div().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
+        : div().relative().max_w(this.bubbleWidth()).px(13).py(8).rounded(18)
           .rounded_tl(isFirstBubble ? 18 : 6).rounded_bl(isLastBubble ? 18 : 6)
           .bg(c.theirs).text_color(c.text)
-          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true)));
+          .child(TextView.markdown(`md-${item.id}`, item.text).selectable(true))
+          .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item))));
   }
 
   steps(c, item, previous) {
@@ -1197,7 +1233,8 @@ export default class ClaudeChat extends View {
       .hover((s) => s.bg(c.hairline))
       .on_click((_e, cx) => this.pick(cx))
       .child("+");
-    const suggestionList = v_flex().px(6).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
+    const suggestionList = v_flex().id("suggestions").max_h(SUGGESTION_LIST_HEIGHT).overflow_y_scrollbar()
+      .track_scroll(this.suggestionScroll).px(6).py(6).rounded(14).bg(c.field).border_1().border_color(c.hairline)
       .children(suggestions.map((command, index) => h_flex().id(`cmd-${command.name}`).gap(10).items_center()
         .px(10).py(6).rounded(9).cursor_pointer().bg(index === (this.suggestionIndex ?? 0) ? c.press : c.field)
         .on_hover((isHovered, cx) => { if (isHovered && this.suggestionIndex !== index) { this.suggestionIndex = index; cx.notify(); } })
@@ -1222,7 +1259,11 @@ export default class ClaudeChat extends View {
       .tooltip(isListening ? "Stop and transcribe" : "Dictate")
       .on_click((_e, cx) => this.toggleVoice(cx))
       .child(svg("mods/claude-chat/icons/mic.svg").size(17).text_color(isListening ? MESSAGE_TEXT : c.meta));
-    const field = h_flex().flex_1().items_end().gap(4).pl(4).pr(3).py(3).rounded(20).border_1()
+    const field = h_flex().flex_1().items_end().gap(4).pl(4).pr(3).py(3).rounded(20)
+      .when(suggestions.length > 0, (el) => el.key_context(PICKER_CONTEXT))
+      .on_action("claude-chat-picker-up", (_e, cx) => this.moveSuggestion(-1, cx))
+      .on_action("claude-chat-picker-down", (_e, cx) => this.moveSuggestion(1, cx))
+      .on_action("claude-chat-picker-close", (_e, cx) => { this.suggestions = []; cx.notify(); }).border_1()
       .border_color(this.isDraftFocused ? c.blueRing : c.fieldBorder).bg(c.field)
       .on_modifiers_changed((e) => { this.isShiftDown = e.modifiers.shift; })
       .on_key_down((e, cx) => {
@@ -1232,17 +1273,6 @@ export default class ClaudeChat extends View {
           cx.stop_propagation();
         }
         const count = this.suggestions?.length ?? 0;
-        if (count > 0 && (e.key === "up" || e.key === "down")) {
-          const step = e.key === "down" ? 1 : -1;
-          this.suggestionIndex = ((this.suggestionIndex ?? 0) + step + count) % count;
-          cx.stop_propagation();
-          cx.notify();
-        }
-        if (count > 0 && e.key === "escape") {
-          this.suggestions = [];
-          cx.stop_propagation();
-          cx.notify();
-        }
         if (count > 0 && e.key === "tab") {
           this.complete(this.suggestions[this.suggestionIndex ?? 0], cx);
           cx.stop_propagation();

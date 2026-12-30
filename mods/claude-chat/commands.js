@@ -15,6 +15,22 @@ const BUILT_INS = [
   ["review", "Review a pull request"],
   ["mcp", "Manage MCP servers (opens in the terminal)"],
   ["help", "Show help"],
+  ["code-review", "Review the current diff for bugs"],
+  ["simplify", "Clean up the changed code"],
+  ["security-review", "Security review of the pending changes"],
+  ["init", "Write a CLAUDE.md for this project"],
+  ["loop", "Run a prompt on a repeating interval"],
+  ["schedule", "Schedule a cloud agent"],
+  ["run", "Launch and drive the app to see a change working"],
+  ["rewind", "Go back to an earlier point in the chat (opens in the terminal)"],
+  ["permissions", "Manage tool permissions (opens in the terminal)"],
+  ["agents", "Manage subagents (opens in the terminal)"],
+  ["hooks", "Manage hooks (opens in the terminal)"],
+  ["plugin", "Manage plugins (opens in the terminal)"],
+  ["add-dir", "Add a working folder"],
+  ["export", "Export the conversation"],
+  ["status", "Show version, model and account"],
+  ["doctor", "Check the installation"],
 ].map(([name, description]) => ({ name, description, source: "built-in" }));
 
 const frontmatterField = (text, field) =>
@@ -53,12 +69,26 @@ async function readCommands(folder, source) {
   }));
 }
 
+// Plugin skills are invoked as plugin:skill.
+async function readPluginSkills(pluginsFolder) {
+  const roots = [];
+  for (const area of ["synced", "cache"]) {
+    for (const group of await listDir(`${pluginsFolder}/${area}`)) {
+      for (const plugin of await listDir(`${pluginsFolder}/${area}/${group}`)) roots.push({ plugin, folder: `${pluginsFolder}/${area}/${group}/${plugin}/skills` });
+    }
+  }
+  const found = await Promise.all(roots.map(({ plugin, folder }) => readSkills(folder, plugin)
+    .then((skills) => skills.map((skill) => ({ ...skill, name: `${plugin}:${skill.name}` })))));
+  return found.flat();
+}
+
 export async function loadCommands(home, projectFolder) {
   const found = await Promise.all([
     projectFolder ? readSkills(`${projectFolder}/.claude/skills`, "project") : [],
     projectFolder ? readCommands(`${projectFolder}/.claude/commands`, "project") : [],
     readSkills(`${home}/.claude/skills`, "yours"),
     readCommands(`${home}/.claude/commands`, "yours"),
+    readPluginSkills(`${home}/.claude/plugins`),
   ]);
   const byName = new Map();
   for (const command of [...found.flat(), ...BUILT_INS]) {
