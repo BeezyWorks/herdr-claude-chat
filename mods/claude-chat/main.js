@@ -207,6 +207,7 @@ export default class ClaudeChat extends View {
     this.savedDraft = shared(this.draftKey()) ?? shared(`claude-chat.draft.${props()?.terminal}`) ?? "";
     if (this.savedDraft) {
       this.draft.set_value(this.savedDraft);
+      this.draft.set_selected_range({ start: this.savedDraft.length, end: this.savedDraft.length });
       this.hasDraft = this.savedDraft.trim().length > 0;
     }
     this.isShiftDown = false;
@@ -217,6 +218,7 @@ export default class ClaudeChat extends View {
     this.imageSizes = new Map();
     this.draft.on("change", (_e, cx) => {
       const value = this.draft.value();
+      this.saveDraft();
       const hasText = value.trim().length > 0;
       const suggestions = matchCommands(this.commands, value).slice(0, SUGGESTION_LIMIT);
       const isChanged = hasText !== this.hasDraft || suggestions.length > 0 || (this.suggestions?.length ?? 0) > 0;

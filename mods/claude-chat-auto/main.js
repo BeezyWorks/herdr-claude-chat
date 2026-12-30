@@ -6,9 +6,9 @@ import * as fs from "fs/promises";
 // This mod lives in the layout of the Mac you look at, so it can open chats for remote sessions too.
 const LABEL = "claude.chat";
 const OPENED_KEY = "claude-chat.auto-opened";
-const CHECK_MS = 1000;
+const CHECK_MS = 250;
 const HEARTBEAT_MS = 15000;
-const ZOOM_TRIES = 5;
+const ZOOM_TRIES = 20;
 
 // appHome() can come back relative to home, and reads resolve relative paths elsewhere.
 const dataDir = () => `${appHome().startsWith("/") ? appHome() : `${home()}/${appHome()}`}/data/claude-chat`;
@@ -71,7 +71,9 @@ export default class AutoOpen extends View {
     if (chat || tries >= ZOOM_TRIES) this.zooming.delete(tab);
     else this.zooming.set(tab, tries + 1);
     if (chat && !chat.zoomed) run("pane.zoom", { pane: chat.pane });
-    if (chat && !chat.focused) run("pane.focus", { pane: chat.pane });
+    // Focusing a pane shows its tab, so only take focus in the tab already on screen, never one opening in the background.
+    const isTabShown = allPanes.some((p) => p.tab === tab && p.focused);
+    if (chat && isTabShown && !chat.focused) run("pane.focus", { pane: chat.pane });
   }
 
   render() {
