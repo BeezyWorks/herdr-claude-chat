@@ -11,12 +11,14 @@ export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: 
 
 export const HelperStatus = { Running: "running", Done: "done", Failed: "failed" };
 const HELPER_TOOLS = new Set(["Agent", "Task"]);
+const BACKGROUND_ID = /(?:running in background with ID|moved to the background \(ID): (\w+)/;
+const OUTPUT_FILE = /Output is being written to: (\S+?\.output)/;
 // The report itself then comes as a later message; the helper's own transcript has it.
 const DELIVERED_ELSEWHERE = /^This agent's report was delivered/;
 
 // A helper's own transcript is all sidechain lines, so its viewer keeps them.
 export const emptyTranscript = ({ isSidechainKept = false } = {}) => ({
-  items: [], stepsById: new Map(), helpers: new Map(), lineCount: 0, title: null,
+  items: [], stepsById: new Map(), helpers: new Map(), scripts: new Map(), lineCount: 0, title: null,
   outputTokens: new Map(), usageByMessage: new Map(), isSidechainKept,
 });
 
@@ -155,6 +157,7 @@ function attachResult(transcript, block, entry) {
   const text = blocksOf(block.content).map((b) => (b.type === "text" ? b.text : `[${b.type}]`)).join("\n");
   step.output = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n… (${text.length - MAX_OUTPUT_CHARS} more characters)` : text;
   step.isError = Boolean(block.is_error) && !HARNESS_RETRY.test(text);
+  if (step.name === "Bash" && !HARNESS_RETRY.test(text)) noteScript(transcript, step, text, entry);
   const helper = transcript.helpers.get(block.tool_use_id);
   if (!helper || HARNESS_RETRY.test(text)) return;
   const result = entry.toolUseResult ?? {};
@@ -168,7 +171,24 @@ function attachResult(transcript, block, entry) {
   helper.endedAt = entry.timestamp;
 }
 
+// A command that runs (or was moved) into the background: it keeps writing to an output file and reports when it ends.
+function noteScript(transcript, step, text, entry) {
+  const taskId = text.match(BACKGROUND_ID)?.[1];
+  const outputPath = text.match(OUTPUT_FILE)?.[1];
+  if (!taskId || !outputPath) return;
+  transcript.scripts.set(step.id, {
+    id: step.id, taskId, outputPath, command: step.input.command ?? "", description: step.input.description || firstLine(step.input.command),
+    status: HelperStatus.Running, startedAt: entry.timestamp, endedAt: null,
+  });
+}
+
 function settleHelper(transcript, text, entry) {
+  const script = transcript.scripts.get(tag(text, "tool-use-id"));
+  if (script) {
+    script.status = tag(text, "status") === "completed" ? HelperStatus.Done : HelperStatus.Failed;
+    script.endedAt = entry.timestamp;
+    return;
+  }
   const helper = transcript.helpers.get(tag(text, "tool-use-id"));
   if (!helper) return;
   const status = tag(text, "status");

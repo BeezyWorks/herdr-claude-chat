@@ -56,9 +56,13 @@ const PICKER_CONTEXT = "ClaudeChatPicker";
 const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
 const COPIED_MS = 1500;
 const HELPER_POLL_MS = 1500;
-const HELPER_WINDOW = { width: 460, height: 600 };
-const HELPERS_SHEET_HEIGHT = 360;
+const HELPERS_SHEET_HEIGHT = 420;
 const helperStatusKey = (terminal) => `claude-chat.helpers.${terminal}`;
+const railKey = (terminal) => `claude-chat.rail.${terminal}`;
+const RAIL_WIDTH = 400;
+const RAIL_HEADER_HEIGHT = 56;
+const RAIL_REPLACE_MS = 200;
+const RailKind = { Helper: "helper", Script: "script" };
 // A reply starts with this line, then the message: "> ↩ <the start of the message it answers>".
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
@@ -135,6 +139,7 @@ export default class ClaudeChat extends View {
     this.held = [];
     this.size = { width: 600, height: 800 };
     if (props()?.helper) return this.initHelper(cx);
+    if (props()?.script) return this.initScriptHeader(cx);
     this.transcript = emptyTranscript();
     this.path = null;
     this.expanded = new Set();
@@ -206,6 +211,7 @@ export default class ClaudeChat extends View {
   }
 
   async close() {
+    if (this.helper || this.script) return this.closeRailMode();
     if (this.voice?.recording) await stopRecording(this.voice.recording);
     await this.setChatFlag("off");
     if (this.isShellAlive()) await hc(["kill", this.shell]);
@@ -842,6 +848,7 @@ export default class ClaudeChat extends View {
   // The same view, opened as a small read-only window on one helper's conversation.
   initHelper(cx) {
     this.helper = props().helper;
+    this.registerRail(RailKind.Helper, this.helper.id);
     this.transcript = emptyTranscript({ isSidechainKept: true });
     this.remoteLines = 0;
     this.expanded = new Set();
@@ -852,6 +859,50 @@ export default class ClaudeChat extends View {
     this.scroll = ScrollHandle.new();
     this.refreshHelper(cx);
     cx.timer.every(HELPER_POLL_MS, (cx) => this.refreshHelper(cx));
+  }
+
+  registerRail(kind, id) {
+    if (props()?.overlay) setShared(railKey(this.terminal), { kind, id, overlay: props().overlay });
+  }
+
+  async closeRailMode() {
+    const rail = shared(railKey(this.terminal));
+    if (rail?.overlay === props()?.overlay) setShared(railKey(this.terminal), null);
+    if (props()?.ownedTerminal) await hc(["kill", props().ownedTerminal]);
+  }
+
+  initScriptHeader(cx) {
+    this.script = props().script;
+    this.registerRail(RailKind.Script, this.script.id);
+    cx.timer.every(HELPER_POLL_MS, (cx) => cx.notify());
+  }
+
+  renderScriptHeader() {
+    const c = this.palette();
+    const status = (shared(helperStatusKey(this.terminal)) ?? {})[this.script.id] ?? HelperStatus.Running;
+    return this.railHeader(c, {
+      eyebrow: "Script", icon: "mods/claude-chat/icons/square-terminal.svg", tint: c.teal,
+      title: this.script.description, subtitle: this.script.command, isMono: true, status,
+    });
+  }
+
+  railHeader(c, { eyebrow, icon, tint, title, subtitle, isMono, status }) {
+    const statusLabel = { [HelperStatus.Running]: "Running", [HelperStatus.Done]: "Done", [HelperStatus.Failed]: "Failed" }[status];
+    const statusColor = { [HelperStatus.Running]: c.blue, [HelperStatus.Done]: c.green, [HelperStatus.Failed]: c.red }[status];
+    return h_flex().id("rail-header").flex_none().h(RAIL_HEADER_HEIGHT).px(12).gap(10).items_center()
+      .bg(`${tint}1A`).border_b(1).border_color(`${tint}55`).font_family(SYSTEM_FONT)
+      .child(div().flex_none().w(30).h(30).rounded(9).bg(`${tint}2E`).flex().items_center().justify_center()
+        .child(svg(icon).size(15).text_color(tint)))
+      .child(v_flex().flex_1().min_w(0)
+        .child(h_flex().gap(6).items_center()
+          .child(div().text_size(9.5).font_semibold().text_color(tint).child(eyebrow.toUpperCase()))
+          .child(div().flex_none().px(6).rounded(7).bg(`${statusColor}22`).text_size(9.5).font_medium().text_color(statusColor)
+            .when(status === HelperStatus.Running, (el) => el.loop("opacity", { from: 0.55, to: 1, period: 1200 }))
+            .child(statusLabel)))
+        .child(div().truncate().text_size(13).font_semibold().text_color(c.text).child(title))
+        .child(div().truncate().text_size(11).text_color(c.meta).when(Boolean(isMono), (el) => el.font_family("SF Mono")).child(subtitle)))
+      .child(div().id("rail-close").flex_none().w(22).h(22).rounded(11).flex().items_center().justify_center().bg(c.press)
+        .text_size(10.5).text_color(c.meta).cursor_pointer().tooltip("Close").on_click(() => closeOverlay(props()?.overlay)).child("✕"));
   }
 
   helperStatus() {
@@ -888,20 +939,13 @@ export default class ClaudeChat extends View {
   renderHelper() {
     const c = this.palette();
     const status = this.helperStatus();
-    const statusLabel = { [HelperStatus.Running]: "Working", [HelperStatus.Done]: "Done", [HelperStatus.Failed]: "Failed" }[status];
-    const statusColor = { [HelperStatus.Running]: c.blue, [HelperStatus.Done]: c.green, [HelperStatus.Failed]: c.red }[status];
     const model = modelOf(this.transcript.items.findLast((i) => i.model)?.model ?? this.helper.model);
-    const header = h_flex().flex_none().h(48).px(12).gap(10).items_center().bg(c.header).border_b(1).border_color(c.hairline)
-      .child(div().flex_none().w(26).h(26).rounded(13).bg(c.avatar).flex().items_center().justify_center()
-        .child(svg("mods/claude-chat/icons/bot.svg").size(14).text_color(model.color)))
-      .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(13).font_semibold().text_color(c.text).child(this.helper.description))
-        .child(div().truncate().text_size(11).text_color(c.meta).child(`${this.helper.type} · ${model.name}`)))
-      .child(div().flex_none().px(7).rounded(8).bg(`${statusColor}22`).text_size(10.5).font_medium().text_color(statusColor).child(statusLabel))
-      .child(div().id("helper-close").flex_none().w(22).h(22).rounded(11).flex().items_center().justify_center().bg(c.press)
-        .text_size(10.5).text_color(c.meta).cursor_pointer().on_click(() => closeOverlay(props()?.overlay)).child("✕"));
+    const header = this.railHeader(c, {
+      eyebrow: `Helper · ${model.name}`, icon: "mods/claude-chat/icons/bot.svg", tint: model.color,
+      title: this.helper.description, subtitle: `${this.helper.type} · started by ${modelOf(this.helper.parentModel).name}`, status,
+    });
     return v_flex().id("helper-root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
-      .rounded(12).overflow_hidden().border_1().border_color(c.hairline)
+      .border_l(1).border_color(c.hairline)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .child(header)
       .child(this.conversation(c, status === HelperStatus.Running ? "working" : "idle"))
@@ -914,18 +958,74 @@ export default class ClaudeChat extends View {
   }
 
   publishHelpers() {
-    const statuses = Object.fromEntries(this.helpers().flatMap((h) => [[h.id, h.status], [`${h.id}:agent`, h.agentId]]));
+    const statuses = Object.fromEntries([
+      ...this.helpers().flatMap((h) => [[h.id, h.status], [`${h.id}:agent`, h.agentId]]),
+      ...this.scripts().map((x) => [x.id, x.status]),
+    ]);
     const key = JSON.stringify(statuses);
     if (key === this.publishedHelpers) return;
     this.publishedHelpers = key;
     setShared(helperStatusKey(this.terminal), statuses);
   }
 
+  scripts() {
+    return [...(this.transcript?.scripts?.values() ?? [])].reverse();
+  }
+
+  railPlacement() {
+    const zoom = Number(settings().zoom) || 1;
+    const bounds = this.rootBounds;
+    if (!bounds) return { width: RAIL_WIDTH, height: this.size.height };
+    return {
+      at: { x: (bounds.x + bounds.width) / zoom - RAIL_WIDTH, y: bounds.y / zoom },
+      width: RAIL_WIDTH, height: bounds.height / zoom,
+    };
+  }
+
   openHelper(helper) {
+    this.railEntry = { kind: RailKind.Helper, item: helper };
     openOverlay({
-      mod: "claude-chat", kind: "window", key: `helper-${helper.id}`, frame: "none", ...HELPER_WINDOW,
+      mod: "claude-chat", kind: "window", key: railKey(this.terminal), frame: "none", ...this.railPlacement(),
       props: { terminal: this.terminal, helper: { id: helper.id, description: helper.description, type: helper.type,
-        model: helper.model, prompt: helper.prompt, agentId: helper.agentId, sessionPath: this.path } },
+        model: helper.model, prompt: helper.prompt, agentId: helper.agentId, sessionPath: this.path, parentModel: this.currentModel().key } },
+    });
+  }
+
+  openScript(script, cx) {
+    this.railEntry = { kind: RailKind.Script, item: script };
+    const machine = machineOf(this.terminal);
+    cx.spawn(async (cx) => {
+      const tail = `tail -n +1 -f '${script.outputPath.replaceAll("'", "'\\''")}'`;
+      const result = await hc(["run", "--json", "--bg", "--no-parent", ...(machine ? ["--on", machine] : []), tail]);
+      const address = result.code === 0 ? JSON.parse(result.stdout).address : null;
+      if (!address) {
+        this.error = `Couldn't show the script: ${(result.stderr || result.stdout).trim()}`;
+        cx.notify();
+        return;
+      }
+      const placement = this.railPlacement();
+      const header = { mod: "claude-chat", props: { terminal: this.terminal, ownedTerminal: address,
+        script: { id: script.id, description: script.description, command: script.command } } };
+      openOverlay({
+        kind: "window", key: railKey(this.terminal), frame: "none", ...placement,
+        layout: { type: "column", background: this.palette().canvas, children: [
+          { type: "block", size: { px: RAIL_HEADER_HEIGHT }, content: header },
+          { type: "block", content: { terminal: address } },
+        ] },
+      });
+    });
+  }
+
+  railOpen() {
+    return shared(railKey(this.terminal)) ?? null;
+  }
+
+  // The rail is its own window; when the panel moves or resizes it is put back against the panel's right edge.
+  replaceRail(cx) {
+    if (!this.railOpen() || !this.railEntry) return;
+    cx.timer.after(RAIL_REPLACE_MS, (cx) => {
+      if (!this.railOpen() || !this.railEntry) return;
+      if (this.railEntry.kind === RailKind.Helper) this.openHelper(this.railEntry.item);
     });
   }
 
@@ -959,13 +1059,26 @@ export default class ClaudeChat extends View {
         .child(div().truncate().text_size(11).text_color(c.meta)
           .child([h.type, modelOf(h.model).name, elapsed(h), h.status === HelperStatus.Running ? "working" : h.status].join(" · "))))
       .child(div().flex_none().text_size(11.5).font_medium().text_color(c.blue).child(h.status === HelperStatus.Running ? "Watch" : "Open"));
+    const scriptRow = (x) => h_flex().id(`script-${x.id}`).gap(10).items_center().px(10).py(8).rounded(12).cursor_pointer()
+      .hover((s) => s.bg(c.press)).on_click((_e, cx) => { this.openScript(x, cx); this.setHelpersOpen(false, cx); })
+      .child(div().flex_none().w(8).h(8).rounded(4).bg(statusColor(x))
+        .when(x.status === HelperStatus.Running, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 1000 })))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(x.description))
+        .child(div().truncate().text_size(11).text_color(c.meta).font_family("SF Mono").child(x.command)))
+      .child(div().flex_none().text_size(11).text_color(c.meta).child(x.status === HelperStatus.Running ? elapsed(x) : x.status))
+      .child(div().flex_none().text_size(11.5).font_medium().text_color(c.blue).child("Show"));
+    const section = (title) => div().px(10).pt(8).pb(2).text_size(10.5).font_semibold().text_color(c.meta).child(title.toUpperCase());
     const helpers = this.helpers();
-    const running = helpers.filter((h) => h.status === HelperStatus.Running).length;
-    const card = v_flex().w_full().px(12).pt(12).pb(8).gap(4).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
-      .child(h_flex().px(6).pb(4).items_center()
-        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child("Helpers"))
-        .child(div().text_size(11.5).text_color(c.meta).child(running > 0 ? `${running} working` : "All done")))
-      .child(v_flex().id("helpers-list").max_h(HELPERS_SHEET_HEIGHT - 70).overflow_y_scrollbar().children(helpers.map(row)));
+    const scripts = this.scripts();
+    const running = [...helpers, ...scripts].filter((h) => h.status === HelperStatus.Running).length;
+    const card = v_flex().w_full().px(12).pt(12).pb(8).gap(2).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
+      .child(h_flex().px(6).pb(2).items_center()
+        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child("In the background"))
+        .child(div().text_size(11.5).text_color(c.meta).child(running > 0 ? `${running} running` : "All done")))
+      .child(v_flex().id("helpers-list").max_h(HELPERS_SHEET_HEIGHT - 60).overflow_y_scrollbar()
+        .when(helpers.length > 0, (el) => el.child(section("Helpers")).children(helpers.map(row)))
+        .when(scripts.length > 0, (el) => el.child(section("Scripts")).children(scripts.map(scriptRow))));
     const backdrop = div().id("helpers-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
       .bg("#00000033").opacity(isDropped ? 1 : 0).transition("opacity", SHEET_MS)
       .on_click((_e, cx) => this.setHelpersOpen(false, cx));
@@ -991,11 +1104,15 @@ export default class ClaudeChat extends View {
 
   render() {
     if (this.helper) return this.renderHelper();
+    if (this.script) return this.renderScriptHeader();
     const c = this.palette();
     const status = this.agent()?.status ?? "unknown";
+    const isRailOpen = Boolean(this.railOpen());
     return v_flex().id("root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
       .on_drop((event, cx) => this.attach(event.paths, cx))
-      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .on_mouse_down("left", (e) => { if (e.bounds) this.rootBounds = e.bounds; })
+      .on_size_change((size, cx) => { this.size = size; this.replaceRail(cx); cx.notify(); })
+      .when(isRailOpen, (el) => el.pr(RAIL_WIDTH))
       .relative()
       .child(this.header(c, status))
       .when(Boolean(this.shelfRow(c)), (el) => el.child(this.shelfRow(c)))
@@ -1006,9 +1123,9 @@ export default class ClaudeChat extends View {
   }
 
   helpersButton(c) {
-    const running = this.helpers().filter((h) => h.status === HelperStatus.Running).length;
-    return div().relative().child(this.iconButton(c, "helpers-toggle", "mods/claude-chat/icons/bot.svg",
-      running > 0 ? `${running} helper${running === 1 ? "" : "s"} working` : "Helpers", Boolean(this.isHelpersOpen),
+    const running = [...this.helpers(), ...this.scripts()].filter((h) => h.status === HelperStatus.Running).length;
+    return div().relative().child(this.iconButton(c, "helpers-toggle", "mods/claude-chat/icons/layers.svg",
+      running > 0 ? `${running} running in the background` : "Helpers and scripts", Boolean(this.isHelpersOpen),
       (cx) => this.setHelpersOpen(!this.isHelpersOpen, cx)))
       .when(running > 0, (el) => el.child(div().absolute().top(-2).right(-2).min_w(14).h(14).px(3).rounded(7).bg(c.blue)
         .flex().items_center().justify_center().text_size(9).font_semibold().text_color(MESSAGE_TEXT).child(String(running))));
@@ -1053,7 +1170,7 @@ export default class ClaudeChat extends View {
       .child(h_flex().id("usage-button").flex_none().gap(6).items_center().pl(8).rounded(16).cursor_pointer()
         .hover((s) => s.bg(c.press)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
-      .when(this.helpers().length > 0, (el) => el.child(this.helpersButton(c)))
+      .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
       .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "shelf-toggle", "mods/claude-chat/icons/git-pull-request.svg",
         this.isShelfOpen() ? "Hide pull requests and links" : "Show pull requests and links", this.isShelfOpen(),
         (cx) => { setShared(SHELF_OPEN_KEY, !this.isShelfOpen()); cx.notify(); })))
