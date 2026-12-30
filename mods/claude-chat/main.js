@@ -205,6 +205,14 @@ export default class ClaudeChat extends View {
 
   async setChatFlag(value) {
     if (!this.terminal) return;
+    const machine = machineOf(this.terminal);
+    if (machine) {
+      const id = this.terminal.slice(machine.length + 1);
+      const result = await exec("/bin/sh", ["-c", `d="$HOME/.config/herdr-app/data/claude-chat"; mkdir -p "$d" && printf %s ${value} > "$d/${id}.chat"`], { on: machine, timeout: 10000 })
+        .catch((error) => ({ code: 1, stderr: String(error) }));
+      if (result.code !== 0) console.log(`claude-chat: could not mark the chat ${value} on ${machine}: ${result.stderr}`);
+      return;
+    }
     try {
       const current = await readTextFile(this.flagPath());
       if (current !== value) await writeTextFile(this.flagPath(), value, current);
@@ -230,6 +238,20 @@ export default class ClaudeChat extends View {
     });
   }
 
+  // Complete lines not yet parsed. A remote session's transcript is on its machine, so only the new tail comes over.
+  async readNewLines(path) {
+    const machine = machineOf(this.terminal);
+    if (!machine) {
+      const text = await fs.readFile(path, "utf8");
+      return text.split("\n").slice(0, -1).slice(this.transcript.lineCount);
+    }
+    const result = await exec("tail", ["-n", `+${this.remoteLines + 1}`, path], { on: machine, timeout: 30000 });
+    if (result.code !== 0) throw new Error(result.stderr.trim() || `tail exited ${result.code}`);
+    const lines = result.stdout.split("\n").slice(0, -1);
+    this.remoteLines += lines.length;
+    return lines;
+  }
+
   refresh(cx) {
     if (this.isLoading) {
       this.isStale = true;
@@ -244,16 +266,15 @@ export default class ClaudeChat extends View {
     if (path !== this.path) {
       this.path = path;
       this.transcript = emptyTranscript();
-      this.watch(cx, path);
+      this.remoteLines = 0;
+      if (!machineOf(this.terminal)) this.watch(cx, path);
     }
     this.isLoading = true;
     cx.spawn(async (cx) => {
       try {
-        const text = await fs.readFile(path, "utf8");
-        const lines = text.split("\n");
-        const complete = text.endsWith("\n") ? lines.slice(0, -1) : lines.slice(0, -1);
+        const fresh = await this.readNewLines(path);
         const before = this.transcript.items.length;
-        addLines(this.transcript, complete.slice(this.transcript.lineCount));
+        addLines(this.transcript, fresh);
         if (before === 0) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
         this.settlePending();
         this.measureImages(cx);
