@@ -39,8 +39,6 @@ const modelOf = (id) => MODELS.find((m) => String(id ?? "").includes(m.key)) ?? 
 const BUBBLE_SHARE = 0.78;
 const REFRESH_FALLBACK_MS = 4000;
 const SHELF_REFRESH_MS = 60000;
-const SHELF_HEIGHT = 35;
-const SHELF_OPEN_KEY = "claude-chat.shelf-open";
 const SHELF_PR_LIMIT = 3;
 const SHELF_SLACK_LIMIT = 2;
 const PR_STATE_COLORS = {
@@ -77,6 +75,7 @@ const splitMarkers = (text) => {
 };
 const splitReply = splitMarkers;
 const pinsHiddenKey = (terminal) => `claude-chat.pins-hidden.${terminal}`;
+const OPEN_SHEET_KEY = "claude-chat.open-sheet";
 const PINS_SHEET_HEIGHT = 440;
 const snippetOf = (text) => {
   const plain = splitReply(text).body.replace(/[`*_#>\[\]]/g, "").replace(/\s+/g, " ").trim();
@@ -211,6 +210,7 @@ export default class ClaudeChat extends View {
     cx.timer.every(SHELF_REFRESH_MS, (cx) => this.updateShelf(cx, true));
     cx.timer.every(500, (cx) => {
       this.saveDraft();
+      this.takeSheetRequest(cx);
       if (this.voice?.state === "recording") cx.notify();
     });
     cx.timer.every(HELD_CHECK_MS, (cx) => { this.releaseHeld(cx); this.watchDialog(cx); if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
@@ -324,34 +324,84 @@ export default class ClaudeChat extends View {
     return (this.shelf?.prs.length ?? 0) + (this.shelf?.slack.length ?? 0) > 0;
   }
 
-  isShelfOpen() {
-    return shared(SHELF_OPEN_KEY) !== false;
-  }
-
-  shelfRow(c) {
+  linksCard(c) {
     const { prs, slack } = this.shelf ?? { prs: [], slack: [] };
-    if (prs.length === 0 && slack.length === 0) return null;
-    const isOpen = this.isShelfOpen();
-    const chip = (id, url, tip) => h_flex().id(id).flex_none().gap(6).items_center().h(24).px(8).rounded(12)
-      .bg(c.press).cursor_pointer().hover((s) => s.bg(c.hairline)).tooltip(tip).on_click(() => openUrl(url));
-    const prChip = (pr) => {
+    const row = (id, url) => h_flex().id(id).gap(10).items_center().px(10).py(9).rounded(12).cursor_pointer()
+      .hover((s) => s.bg(c.press)).tooltip(url).on_click(() => openUrl(url));
+    const prRow = (pr) => {
       const color = PR_STATE_COLORS[pr.state];
-      return chip(`pr-${pr.url}`, pr.url, `${pr.title}\n${pr.url}`)
-        .child(svg("mods/claude-chat/icons/git-pull-request.svg").size(12).text_color(color))
-        .child(div().flex_none().text_size(11.5).font_semibold().text_color(c.text).child(`#${pr.number}`))
-        .when(Boolean(pr.ticket), (el) => el.child(div().flex_none().text_size(11).text_color(c.meta).child(pr.ticket)))
-        .child(div().max_w(180).truncate().text_size(11.5).text_color(c.text).child(pr.shortTitle))
-        .child(div().flex_none().px(6).rounded(8).bg(`${color}22`).text_size(10.5).font_medium().text_color(color)
+      return row(`pr-${pr.url}`, pr.url)
+        .child(div().flex_none().w(30).h(30).rounded(9).bg(`${color}1F`).flex().items_center().justify_center()
+          .child(svg("mods/claude-chat/icons/git-pull-request.svg").size(15).text_color(color)))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(pr.shortTitle))
+          .child(h_flex().gap(6).text_size(11).text_color(c.meta)
+            .child(div().child(`#${pr.number}`))
+            .when(Boolean(pr.ticket), (el) => el.child(div().child("·")).child(div().child(pr.ticket)))))
+        .child(div().flex_none().px(8).py(1).rounded(9).bg(`${color}22`).text_size(11).font_medium().text_color(color)
           .child(PR_STATE_LABELS[pr.state]));
     };
-    const slackChip = (link) => chip(`slack-${link.url}`, link.url, link.url)
-      .child(svg("mods/claude-chat/icons/message-square.svg").size(12).text_color(c.meta))
-      .child(div().max_w(200).truncate().text_size(11.5).text_color(c.text).child(link.label ?? "Slack message"));
-    return div().id("shelf-wrap").flex_none().overflow_hidden().h(isOpen ? SHELF_HEIGHT : 0)
-      .transition("height", { duration: SHEET_MS, easing: "ease-out" })
-      .child(h_flex().id("shelf").h(SHELF_HEIGHT).gap(6).px(12).items_center().overflow_x_scroll()
-        .bg(c.header).border_b(1).border_color(c.hairline)
-        .children([...prs.map(prChip), ...slack.map(slackChip)]));
+    const slackRow = (link) => row(`slack-${link.url}`, link.url)
+      .child(div().flex_none().w(30).h(30).rounded(9).bg(c.press).flex().items_center().justify_center()
+        .child(svg("mods/claude-chat/icons/message-square.svg").size(15).text_color(c.meta)))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(link.label ?? "Slack message"))
+        .child(div().truncate().text_size(11).text_color(c.meta).child("Slack")));
+    const section = (title) => div().px(10).pt(6).pb(2).text_size(10.5).font_semibold().text_color(c.meta).child(title.toUpperCase());
+    return v_flex().gap(2)
+      .when(prs.length > 0, (el) => el.child(section("Pull requests")).children(prs.map(prRow)))
+      .when(slack.length > 0, (el) => el.child(section("Slack")).children(slack.map(slackRow)));
+  }
+
+  takeSheetRequest(cx) {
+    const requests = shared(OPEN_SHEET_KEY) ?? {};
+    if (!(this.terminal in requests)) return;
+    const name = requests[this.terminal];
+    const { [this.terminal]: _taken, ...rest } = requests;
+    setShared(OPEN_SHEET_KEY, rest);
+    if (name === "usage") this.setUsageOpen(true, cx);
+    else if (name === "helpers") this.setHelpersOpen(true, cx);
+    else this.setDropOpen(name || null, cx);
+  }
+
+  setDropOpen(name, cx) {
+    if (name && this.isUsageOpen) this.setUsageOpen(false, cx);
+    if (name) {
+      this.drop = name;
+      this.dropShown = name;
+      cx.timer.after(16, (cx) => { if (this.drop === name) { this.isDropDown = true; cx.notify(); } });
+    } else {
+      this.drop = null;
+      this.isDropDown = false;
+      cx.timer.after(SHEET_MS, (cx) => { if (!this.drop) { this.dropShown = null; cx.notify(); } });
+    }
+    cx.notify();
+  }
+
+  toggleDrop(name, cx) {
+    this.setDropOpen(this.drop === name ? null : name, cx);
+  }
+
+  dropSheet(c) {
+    const name = this.dropShown;
+    const spec = {
+      links: { title: "Pull requests and links", height: 380, body: () => this.linksCard(c), note: "" },
+      pins: { title: "Pinned", height: PINS_SHEET_HEIGHT, body: () => this.pinsList(c), note: `${this.pins().length}` },
+    }[name];
+    if (!spec) return div();
+    const isDown = Boolean(this.isDropDown) && this.drop === name;
+    const card = v_flex().w_full().px(12).pt(12).pb(10).gap(8).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
+      .child(h_flex().px(6).items_center()
+        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child(spec.title))
+        .child(div().text_size(11.5).text_color(c.meta).child(spec.note)))
+      .child(v_flex().id(`${name}-list`).max_h(spec.height - 60).overflow_y_scrollbar().child(spec.body()));
+    const backdrop = div().id("drop-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
+      .bg("#00000033").opacity(isDown ? 1 : 0).transition("opacity", SHEET_MS)
+      .on_click((_e, cx) => this.setDropOpen(null, cx));
+    const sheet = div().absolute().left(0).right(0).top(HEADER_HEIGHT).overflow_hidden()
+      .h(isDown ? spec.height : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
+      .child(card);
+    return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
   }
 
   // Complete lines not yet parsed. A remote session's transcript is on its machine, so only the new tail comes over.
@@ -990,26 +1040,11 @@ export default class ClaudeChat extends View {
 
   unpin(id, cx) {
     setShared(pinsHiddenKey(this.terminal), [...(shared(pinsHiddenKey(this.terminal)) ?? []), id]);
-    if (this.pins().length === 0) this.setPinsOpen(false, cx);
+    if (this.pins().length === 0) this.setDropOpen(null, cx);
     cx.notify();
   }
 
-  setPinsOpen(isOpen, cx) {
-    this.isPinsOpen = isOpen;
-    if (isOpen) {
-      this.setUsageOpen(false, cx);
-      if (this.isHelpersOpen) this.setHelpersOpen(false, cx);
-      this.isPinsShown = true;
-      cx.timer.after(16, (cx) => { this.isPinsDropped = true; cx.notify(); });
-    } else {
-      this.isPinsDropped = false;
-      cx.timer.after(SHEET_MS, (cx) => { if (!this.isPinsOpen) { this.isPinsShown = false; cx.notify(); } });
-    }
-    cx.notify();
-  }
-
-  pinsSheet(c) {
-    const isDropped = Boolean(this.isPinsDropped);
+  pinsList(c) {
     const card = (p) => v_flex().id(`pin-${p.item.id}`).gap(4).px(12).py(10).rounded(14).bg(c.theirs)
       .child(h_flex().gap(6).items_center()
         .child(svg("mods/claude-chat/icons/pin.svg").size(12).text_color(c.blue))
@@ -1018,26 +1053,14 @@ export default class ClaudeChat extends View {
         .child(div().id(`unpin-${p.item.id}`).flex_none().px(6).py(1).rounded(6).text_size(11).text_color(c.meta).cursor_pointer()
           .hover((s) => s.bg(c.press)).tooltip("Unpin").on_click((_e, cx) => this.unpin(p.item.id, cx)).child("Unpin")))
       .child(TextView.markdown(`pin-md-${p.item.id}`, p.body).selectable(true));
-    const pins = this.pins();
-    const sheetCard = v_flex().w_full().px(12).pt(12).pb(10).gap(8).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
-      .child(h_flex().px(6).items_center()
-        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child("Pinned"))
-        .child(div().text_size(11.5).text_color(c.meta).child(`${pins.length}`)))
-      .child(v_flex().id("pins-list").gap(8).max_h(PINS_SHEET_HEIGHT - 60).overflow_y_scrollbar().children(pins.map(card)));
-    const backdrop = div().id("pins-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
-      .bg("#00000033").opacity(isDropped ? 1 : 0).transition("opacity", SHEET_MS)
-      .on_click((_e, cx) => this.setPinsOpen(false, cx));
-    const sheet = div().absolute().left(0).right(0).top(HEADER_HEIGHT).overflow_hidden()
-      .h(isDropped ? PINS_SHEET_HEIGHT : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
-      .child(sheetCard);
-    return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
+    return v_flex().gap(8).children(this.pins().map(card));
   }
 
   setHelpersOpen(isOpen, cx) {
     this.isHelpersOpen = isOpen;
     if (isOpen) {
       this.setUsageOpen(false, cx);
-      if (this.isPinsOpen) this.setPinsOpen(false, cx);
+      this.setDropOpen(null, cx);
       this.isHelpersShown = true;
       cx.timer.after(16, (cx) => { this.isHelpersDropped = true; cx.notify(); });
     } else {
@@ -1116,18 +1139,17 @@ export default class ClaudeChat extends View {
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .relative()
       .child(this.header(c, status))
-      .when(Boolean(this.shelfRow(c)), (el) => el.child(this.shelfRow(c)))
       .child(this.conversation(c, status))
       .child(this.footer(c, status))
       .when(Boolean(this.isUsageShown), (el) => el.child(this.usageSheet(c)))
       .when(Boolean(this.isHelpersShown), (el) => el.child(this.helpersSheet(c)))
-      .when(Boolean(this.isPinsShown), (el) => el.child(this.pinsSheet(c)));
+      .when(Boolean(this.dropShown), (el) => el.child(this.dropSheet(c)));
   }
 
   pinsButton(c) {
     const count = this.pins().length;
     return div().relative().child(this.iconButton(c, "pins-toggle", "mods/claude-chat/icons/pin.svg",
-      `${count} pinned`, Boolean(this.isPinsOpen), (cx) => this.setPinsOpen(!this.isPinsOpen, cx)))
+      `${count} pinned`, this.drop === "pins", (cx) => this.toggleDrop("pins", cx)))
       .child(div().absolute().top(-2).right(-2).min_w(14).h(14).px(3).rounded(7).bg(c.meta)
         .flex().items_center().justify_center().text_size(9).font_semibold().text_color(MESSAGE_TEXT).child(String(count)));
   }
@@ -1182,9 +1204,8 @@ export default class ClaudeChat extends View {
         .child(tally).child(ring))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
-      .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "shelf-toggle", "mods/claude-chat/icons/git-pull-request.svg",
-        this.isShelfOpen() ? "Hide pull requests and links" : "Show pull requests and links", this.isShelfOpen(),
-        (cx) => { setShared(SHELF_OPEN_KEY, !this.isShelfOpen()); cx.notify(); })))
+      .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "links-toggle", "mods/claude-chat/icons/git-pull-request.svg",
+        "Pull requests and links", this.drop === "links", (cx) => this.toggleDrop("links", cx))))
       .child(this.iconButton(c, "new-shell", "mods/claude-chat/icons/square-terminal.svg", "Shell in this folder",
         Boolean(this.shell && this.openSheetId(this.shell)), (cx) => this.toggleShell(cx)))
       .child(this.iconButton(c, "under-the-hood", "mods/claude-chat/icons/eye.svg", "Under the hood: the real terminal",
@@ -1196,7 +1217,7 @@ export default class ClaudeChat extends View {
     this.isUsageOpen = isOpen;
     if (isOpen) {
       if (this.isHelpersOpen) this.setHelpersOpen(false, cx);
-      if (this.isPinsOpen) this.setPinsOpen(false, cx);
+      if (this.drop) this.setDropOpen(null, cx);
       this.isUsageShown = true;
       this.refreshUsage(cx);
       cx.timer.after(16, (cx) => { this.isUsageDropped = true; cx.notify(); });

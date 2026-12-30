@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { terminals, panes, run, shared, setShared, appHome, checking } from "herdr";
+import { terminals, panes, run, shared, setShared, appHome, home, checking } from "herdr";
 import * as fs from "fs/promises";
 
 // The open-chat hook labels each new Claude session's terminal claude.chat=open, on whichever machine it runs.
@@ -10,7 +10,11 @@ const CHECK_MS = 1000;
 const HEARTBEAT_MS = 15000;
 const ZOOM_TRIES = 5;
 
-const heartbeatPath = () => `${appHome()}/data/claude-chat/auto-open.heartbeat`;
+// appHome() can come back relative to home, and reads resolve relative paths elsewhere.
+const dataDir = () => `${appHome().startsWith("/") ? appHome() : `${home()}/${appHome()}`}/data/claude-chat`;
+const heartbeatPath = () => `${dataDir()}/auto-open.heartbeat`;
+const sheetRequestPath = () => `${dataDir()}/open-sheet.json`;
+const OPEN_SHEET_KEY = "claude-chat.open-sheet";
 
 export default class AutoOpen extends View {
   init(_props, cx) {
@@ -19,6 +23,19 @@ export default class AutoOpen extends View {
     this.beat();
     cx.timer.every(HEARTBEAT_MS, () => this.beat());
     cx.timer.every(CHECK_MS, () => this.check());
+    cx.timer.every(CHECK_MS, () => { this.relaySheetRequest(); });
+  }
+
+  // Scripts can't reach shared state, so `{"t12": "links"}` in this file opens that panel's sheet.
+  async relaySheetRequest() {
+    const text = await fs.readFile(sheetRequestPath(), "utf8").catch(() => null);
+    if (text === null) return;
+    await fs.unlink(sheetRequestPath()).catch((error) => console.log(`claude-chat-auto: could not clear the sheet request: ${error}`));
+    try {
+      setShared(OPEN_SHEET_KEY, { ...(shared(OPEN_SHEET_KEY) ?? {}), ...JSON.parse(text) });
+    } catch (error) {
+      console.log(`claude-chat-auto: bad sheet request: ${error}`);
+    }
   }
 
   beat() {
