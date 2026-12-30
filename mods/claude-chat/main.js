@@ -12,7 +12,8 @@ import { usageRings } from "./rings.js";
 import { readDialog, keysToChoose } from "./prompt.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
-import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
+import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
+import { findHelperFile } from "./helpers.js";
 
 // macOS's San Francisco, as Messages uses.
 const SYSTEM_FONT = ".SystemUIFont";
@@ -54,6 +55,10 @@ const SUGGESTION_ROWS = 8;
 const PICKER_CONTEXT = "ClaudeChatPicker";
 const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
 const COPIED_MS = 1500;
+const HELPER_POLL_MS = 1500;
+const HELPER_WINDOW = { width: 460, height: 600 };
+const HELPERS_SHEET_HEIGHT = 360;
+const helperStatusKey = (terminal) => `claude-chat.helpers.${terminal}`;
 // A reply starts with this line, then the message: "> ↩ <the start of the message it answers>".
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
@@ -129,6 +134,7 @@ export default class ClaudeChat extends View {
     this.pending = [];
     this.held = [];
     this.size = { width: 600, height: 800 };
+    if (props()?.helper) return this.initHelper(cx);
     this.transcript = emptyTranscript();
     this.path = null;
     this.expanded = new Set();
@@ -378,6 +384,7 @@ export default class ClaudeChat extends View {
         this.measureImages(cx);
         this.syncPaneName();
         this.updateShelf(cx);
+        this.publishHelpers();
         this.error = null;
         this.stickToBottom();
       } catch (error) {
@@ -832,6 +839,142 @@ export default class ClaudeChat extends View {
     cx.notify();
   }
 
+  // The same view, opened as a small read-only window on one helper's conversation.
+  initHelper(cx) {
+    this.helper = props().helper;
+    this.transcript = emptyTranscript({ isSidechainKept: true });
+    this.remoteLines = 0;
+    this.expanded = new Set();
+    this.imageSizes = new Map();
+    this.firstShown = 0;
+    this.isPinned = true;
+    this.childCount = 0;
+    this.scroll = ScrollHandle.new();
+    this.refreshHelper(cx);
+    cx.timer.every(HELPER_POLL_MS, (cx) => this.refreshHelper(cx));
+  }
+
+  helperStatus() {
+    return (shared(helperStatusKey(this.terminal)) ?? {})[this.helper.id] ?? HelperStatus.Running;
+  }
+
+  refreshHelper(cx) {
+    if (this.isLoading) return;
+    this.isLoading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const machine = machineOf(this.terminal);
+        const agentId = (shared(helperStatusKey(this.terminal)) ?? {})[`${this.helper.id}:agent`] ?? this.helper.agentId;
+        this.path ??= await findHelperFile({ ...this.helper, agentId }, machine);
+        if (!this.path) {
+          this.error = "Waiting for the helper to start…";
+          return;
+        }
+        const fresh = await this.readNewLines(this.path);
+        if (fresh.length > 0) {
+          addLines(this.transcript, fresh);
+          this.stickToBottom();
+        }
+        this.error = null;
+      } catch (error) {
+        this.error = `Couldn't read the helper's conversation: ${error.message ?? error}`;
+      } finally {
+        this.isLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderHelper() {
+    const c = this.palette();
+    const status = this.helperStatus();
+    const statusLabel = { [HelperStatus.Running]: "Working", [HelperStatus.Done]: "Done", [HelperStatus.Failed]: "Failed" }[status];
+    const statusColor = { [HelperStatus.Running]: c.blue, [HelperStatus.Done]: c.green, [HelperStatus.Failed]: c.red }[status];
+    const model = modelOf(this.transcript.items.findLast((i) => i.model)?.model ?? this.helper.model);
+    const header = h_flex().flex_none().h(48).px(12).gap(10).items_center().bg(c.header).border_b(1).border_color(c.hairline)
+      .child(div().flex_none().w(26).h(26).rounded(13).bg(c.avatar).flex().items_center().justify_center()
+        .child(svg("mods/claude-chat/icons/bot.svg").size(14).text_color(model.color)))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).font_semibold().text_color(c.text).child(this.helper.description))
+        .child(div().truncate().text_size(11).text_color(c.meta).child(`${this.helper.type} · ${model.name}`)))
+      .child(div().flex_none().px(7).rounded(8).bg(`${statusColor}22`).text_size(10.5).font_medium().text_color(statusColor).child(statusLabel))
+      .child(div().id("helper-close").flex_none().w(22).h(22).rounded(11).flex().items_center().justify_center().bg(c.press)
+        .text_size(10.5).text_color(c.meta).cursor_pointer().on_click(() => closeOverlay(props()?.overlay)).child("✕"));
+    return v_flex().id("helper-root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
+      .rounded(12).overflow_hidden().border_1().border_color(c.hairline)
+      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .child(header)
+      .child(this.conversation(c, status === HelperStatus.Running ? "working" : "idle"))
+      .child(div().flex_none().px(14).py(7).bg(c.header).border_t(1).border_color(c.hairline).text_size(11).text_color(c.meta)
+        .child("Read-only: you can watch this helper, not talk to it."));
+  }
+
+  helpers() {
+    return [...(this.transcript?.helpers?.values() ?? [])].reverse();
+  }
+
+  publishHelpers() {
+    const statuses = Object.fromEntries(this.helpers().flatMap((h) => [[h.id, h.status], [`${h.id}:agent`, h.agentId]]));
+    const key = JSON.stringify(statuses);
+    if (key === this.publishedHelpers) return;
+    this.publishedHelpers = key;
+    setShared(helperStatusKey(this.terminal), statuses);
+  }
+
+  openHelper(helper) {
+    openOverlay({
+      mod: "claude-chat", kind: "window", key: `helper-${helper.id}`, frame: "none", ...HELPER_WINDOW,
+      props: { terminal: this.terminal, helper: { id: helper.id, description: helper.description, type: helper.type,
+        model: helper.model, prompt: helper.prompt, agentId: helper.agentId, sessionPath: this.path } },
+    });
+  }
+
+  setHelpersOpen(isOpen, cx) {
+    this.isHelpersOpen = isOpen;
+    if (isOpen) {
+      this.setUsageOpen(false, cx);
+      this.isHelpersShown = true;
+      cx.timer.after(16, (cx) => { this.isHelpersDropped = true; cx.notify(); });
+    } else {
+      this.isHelpersDropped = false;
+      cx.timer.after(SHEET_MS, (cx) => { if (!this.isHelpersOpen) { this.isHelpersShown = false; cx.notify(); } });
+    }
+    cx.notify();
+  }
+
+  helpersSheet(c) {
+    const isDropped = Boolean(this.isHelpersDropped);
+    const now = Date.now();
+    const elapsed = (h) => {
+      const seconds = Math.max(0, Math.round(((h.endedAt ? Date.parse(h.endedAt) : now) - Date.parse(h.startedAt)) / 1000));
+      return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+    };
+    const statusColor = (h) => ({ [HelperStatus.Running]: c.blue, [HelperStatus.Done]: c.green, [HelperStatus.Failed]: c.red }[h.status]);
+    const row = (h) => h_flex().id(`helper-${h.id}`).gap(10).items_center().px(10).py(8).rounded(12).cursor_pointer()
+      .hover((s) => s.bg(c.press)).on_click((_e, cx) => { this.openHelper(h); this.setHelpersOpen(false, cx); })
+      .child(div().flex_none().w(8).h(8).rounded(4).bg(statusColor(h))
+        .when(h.status === HelperStatus.Running, (el) => el.loop("opacity", { from: 0.3, to: 1, period: 1000 })))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13).font_medium().text_color(c.text).child(h.description))
+        .child(div().truncate().text_size(11).text_color(c.meta)
+          .child([h.type, modelOf(h.model).name, elapsed(h), h.status === HelperStatus.Running ? "working" : h.status].join(" · "))))
+      .child(div().flex_none().text_size(11.5).font_medium().text_color(c.blue).child(h.status === HelperStatus.Running ? "Watch" : "Open"));
+    const helpers = this.helpers();
+    const running = helpers.filter((h) => h.status === HelperStatus.Running).length;
+    const card = v_flex().w_full().px(12).pt(12).pb(8).gap(4).rounded_bl(22).rounded_br(22).bg(c.canvas).border_b(1).border_color(c.hairline)
+      .child(h_flex().px(6).pb(4).items_center()
+        .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child("Helpers"))
+        .child(div().text_size(11.5).text_color(c.meta).child(running > 0 ? `${running} working` : "All done")))
+      .child(v_flex().id("helpers-list").max_h(HELPERS_SHEET_HEIGHT - 70).overflow_y_scrollbar().children(helpers.map(row)));
+    const backdrop = div().id("helpers-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
+      .bg("#00000033").opacity(isDropped ? 1 : 0).transition("opacity", SHEET_MS)
+      .on_click((_e, cx) => this.setHelpersOpen(false, cx));
+    const sheet = div().absolute().left(0).right(0).top(HEADER_HEIGHT).overflow_hidden()
+      .h(isDropped ? HELPERS_SHEET_HEIGHT : 0).transition("height", { duration: SHEET_MS, easing: "ease-out" })
+      .child(card);
+    return div().absolute().left(0).right(0).top(0).bottom(0).child(backdrop).child(sheet);
+  }
+
   agent() {
     return agents().find((a) => a.address === this.terminal) ?? null;
   }
@@ -847,6 +990,7 @@ export default class ClaudeChat extends View {
   }
 
   render() {
+    if (this.helper) return this.renderHelper();
     const c = this.palette();
     const status = this.agent()?.status ?? "unknown";
     return v_flex().id("root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
@@ -857,7 +1001,17 @@ export default class ClaudeChat extends View {
       .when(Boolean(this.shelfRow(c)), (el) => el.child(this.shelfRow(c)))
       .child(this.conversation(c, status))
       .child(this.footer(c, status))
-      .when(Boolean(this.isUsageShown), (el) => el.child(this.usageSheet(c)));
+      .when(Boolean(this.isUsageShown), (el) => el.child(this.usageSheet(c)))
+      .when(Boolean(this.isHelpersShown), (el) => el.child(this.helpersSheet(c)));
+  }
+
+  helpersButton(c) {
+    const running = this.helpers().filter((h) => h.status === HelperStatus.Running).length;
+    return div().relative().child(this.iconButton(c, "helpers-toggle", "mods/claude-chat/icons/bot.svg",
+      running > 0 ? `${running} helper${running === 1 ? "" : "s"} working` : "Helpers", Boolean(this.isHelpersOpen),
+      (cx) => this.setHelpersOpen(!this.isHelpersOpen, cx)))
+      .when(running > 0, (el) => el.child(div().absolute().top(-2).right(-2).min_w(14).h(14).px(3).rounded(7).bg(c.blue)
+        .flex().items_center().justify_center().text_size(9).font_semibold().text_color(MESSAGE_TEXT).child(String(running))));
   }
 
   iconButton(c, id, icon, tip, isActive, action) {
@@ -899,6 +1053,7 @@ export default class ClaudeChat extends View {
       .child(h_flex().id("usage-button").flex_none().gap(6).items_center().pl(8).rounded(16).cursor_pointer()
         .hover((s) => s.bg(c.press)).on_click((_e, cx) => this.setUsageOpen(!this.isUsageOpen, cx))
         .child(tally).child(ring))
+      .when(this.helpers().length > 0, (el) => el.child(this.helpersButton(c)))
       .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "shelf-toggle", "mods/claude-chat/icons/git-pull-request.svg",
         this.isShelfOpen() ? "Hide pull requests and links" : "Show pull requests and links", this.isShelfOpen(),
         (cx) => { setShared(SHELF_OPEN_KEY, !this.isShelfOpen()); cx.notify(); })))
@@ -912,6 +1067,7 @@ export default class ClaudeChat extends View {
   setUsageOpen(isOpen, cx) {
     this.isUsageOpen = isOpen;
     if (isOpen) {
+      if (this.isHelpersOpen) this.setHelpersOpen(false, cx);
       this.isUsageShown = true;
       this.refreshUsage(cx);
       cx.timer.after(16, (cx) => { this.isUsageDropped = true; cx.notify(); });
@@ -1157,7 +1313,7 @@ export default class ClaudeChat extends View {
   }
 
   replyButton(c, item) {
-    const isShown = this.hoveredId === item.id;
+    const isShown = this.hoveredId === item.id && !this.helper;
     return div().id(`reply-${item.id}`).flex_none().w(24).h(24).rounded(12).flex().items_center().justify_center()
       .cursor_pointer().opacity(isShown ? 1 : 0).hover((s) => s.bg(c.press)).tooltip("Reply to this")
       .on_click((_e, cx) => {

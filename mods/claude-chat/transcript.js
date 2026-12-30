@@ -9,7 +9,16 @@ const PASTED = /<pasted_content[^>]*>([\s\S]*?)<\/pasted_content[^>]*>/g;
 
 export const ItemKind = { User: "user", Bubble: "bubble", Steps: "steps", Note: "note" };
 
-export const emptyTranscript = () => ({ items: [], stepsById: new Map(), lineCount: 0, title: null, outputTokens: new Map(), usageByMessage: new Map() });
+export const HelperStatus = { Running: "running", Done: "done", Failed: "failed" };
+const HELPER_TOOLS = new Set(["Agent", "Task"]);
+// The report itself then comes as a later message; the helper's own transcript has it.
+const DELIVERED_ELSEWHERE = /^This agent's report was delivered/;
+
+// A helper's own transcript is all sidechain lines, so its viewer keeps them.
+export const emptyTranscript = ({ isSidechainKept = false } = {}) => ({
+  items: [], stepsById: new Map(), helpers: new Map(), lineCount: 0, title: null,
+  outputTokens: new Map(), usageByMessage: new Map(), isSidechainKept,
+});
 
 export function addLines(transcript, lines) {
   for (const line of lines) {
@@ -25,11 +34,14 @@ export function addLines(transcript, lines) {
 
 function addEntry(transcript, entry) {
   if (entry.type === "ai-title" && entry.aiTitle) transcript.title = entry.aiTitle;
-  if (entry.isSidechain || entry.isMeta || entry.isCompactSummary) return;
+  if ((entry.isSidechain && !transcript.isSidechainKept) || entry.isMeta || entry.isCompactSummary) return;
   if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
     const shown = userText(String(entry.attachment.prompt ?? ""));
     if (shown && !shown.isNote) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: shown.text, at: entry.timestamp });
     return;
+  }
+  if (entry.type === "queue-operation" && typeof entry.content === "string" && entry.content.includes("<task-notification>")) {
+    settleHelper(transcript, entry.content, entry);
   }
   if (entry.type === "user") addUser(transcript, entry);
   if (entry.type === "assistant") addAssistant(transcript, entry);
@@ -40,9 +52,10 @@ const blocksOf = (content) => (typeof content === "string" ? [{ type: "text", te
 function addUser(transcript, entry) {
   const blocks = blocksOf(entry.message?.content);
   for (const block of blocks) {
-    if (block.type === "tool_result") attachResult(transcript, block);
+    if (block.type === "tool_result") attachResult(transcript, block, entry);
   }
   const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+  if (text.includes("<task-notification>")) settleHelper(transcript, text, entry);
   const hasImage = blocks.some((b) => b.type === "image");
   const shown = userText(text);
   if (shown === null) return;
@@ -120,6 +133,14 @@ export function splitBubbles(text) {
 function addStep(transcript, entry, block) {
   const step = { id: block.id, name: block.name, input: block.input ?? {}, output: null, isError: false };
   transcript.stepsById.set(block.id, step);
+  if (HELPER_TOOLS.has(block.name)) {
+    const input = block.input ?? {};
+    transcript.helpers.set(block.id, {
+      id: block.id, description: input.description ?? "A helper", type: input.subagent_type ?? "general-purpose",
+      model: input.model ?? null, prompt: input.prompt ?? "", agentId: null, status: HelperStatus.Running,
+      startedAt: entry.timestamp, endedAt: null, report: null, tokens: null,
+    });
+  }
   const last = transcript.items.at(-1);
   if (last?.kind === ItemKind.Steps) {
     last.steps.push(step);
@@ -128,12 +149,34 @@ function addStep(transcript, entry, block) {
   else transcript.items.push({ kind: ItemKind.Steps, id: `steps-${block.id}`, steps: [step], at: entry.timestamp, model: entry.message?.model, messageId: entry.message?.id });
 }
 
-function attachResult(transcript, block) {
+function attachResult(transcript, block, entry) {
   const step = transcript.stepsById.get(block.tool_use_id);
   if (!step) return;
   const text = blocksOf(block.content).map((b) => (b.type === "text" ? b.text : `[${b.type}]`)).join("\n");
   step.output = text.length > MAX_OUTPUT_CHARS ? `${text.slice(0, MAX_OUTPUT_CHARS)}\n… (${text.length - MAX_OUTPUT_CHARS} more characters)` : text;
   step.isError = Boolean(block.is_error) && !HARNESS_RETRY.test(text);
+  const helper = transcript.helpers.get(block.tool_use_id);
+  if (!helper || HARNESS_RETRY.test(text)) return;
+  const result = entry.toolUseResult ?? {};
+  helper.agentId = result.agentId ?? helper.agentId;
+  helper.model = result.resolvedModel ?? helper.model;
+  if (result.isAsync) return;
+  helper.status = step.isError ? HelperStatus.Failed : HelperStatus.Done;
+  const report = text.replace(/\n*agentId: [\s\S]*$/, "").trim();
+  helper.report = DELIVERED_ELSEWHERE.test(report) ? null : report;
+  helper.tokens = result.totalTokens ?? null;
+  helper.endedAt = entry.timestamp;
+}
+
+function settleHelper(transcript, text, entry) {
+  const helper = transcript.helpers.get(tag(text, "tool-use-id"));
+  if (!helper) return;
+  const status = tag(text, "status");
+  helper.status = status === "completed" ? HelperStatus.Done : status === "running" ? HelperStatus.Running : HelperStatus.Failed;
+  const result = tag(text, "result");
+  helper.report = result && !DELIVERED_ELSEWHERE.test(result) ? result : helper.report;
+  helper.agentId = tag(text, "task-id") ?? helper.agentId;
+  helper.endedAt = entry.timestamp;
 }
 
 const baseName = (path) => String(path ?? "").split("/").pop();

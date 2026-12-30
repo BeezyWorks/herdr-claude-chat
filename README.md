@@ -10,6 +10,7 @@ The terminal is still running underneath. The chat reads its transcript and type
 - If you send a message while Claude is working, it waits in the chat. You can send it now, edit it or delete it. ■ stops Claude.
 - The mic records your voice and turns it into text on your own Mac (whisper.cpp). The audio never leaves your machine.
 - A shelf under the header pins the pull requests and Slack messages the chat is about: the branch's PR, plus any linked in the chat, with each PR's ticket and status (draft, in review, approved, conflicts, merged). Click one to open it. PRs need the `gh` CLI.
+- Helpers (subagents) get their own sheet: the robot button in the header lists them with a live status, and clicking one opens its conversation in a small read-only chat window.
 - The header shows the model, the session's token count and cost, and rings for your 5-hour and weekly limits.
   The buttons on the right open a shell in the project folder and the real terminal ("under the hood").
 
