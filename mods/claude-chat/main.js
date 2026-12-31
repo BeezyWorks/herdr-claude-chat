@@ -16,7 +16,8 @@ import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
 import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
-import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
+import { readBox, isHint, isPastedChip, isWhole, isPartOf, isSameMessage } from "./sending.js";
+import { queueOp, QueueOp, newQueueEntry, newCallId } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 import { findHelperFile } from "./helpers.js";
@@ -80,6 +81,13 @@ const CHUNK_BYTES = 6000000;
 // pieces with more time each, and a first look reads only its tail.
 const REMOTE_CHUNK_BYTES = 500000;
 const SEND_RETRY_DELAYS_MS = [3000, 10000, 30000, 60000, 120000];
+// A bit more than the 30 seconds after which Herdr stops an `hc` command, so by then a send is over either way.
+const SEND_LIMIT_MS = 40000;
+const READ_WAIT_MS = 3000;
+const READ_GIVE_UP_MS = 5 * 60 * 1000;
+const RESEND_AGE_LIMIT_MS = 10 * 60 * 1000;
+const RECENT_MESSAGES = 200;
+const sendingKey = (terminal) => `claude-chat.sending.${terminal}`;
 const REMOTE_TAIL_BYTES = 1500000;
 const CHUNK_TIMEOUT_MS = 30000;
 const REMOTE_CHUNK_TIMEOUT_MS = 60000;
@@ -104,6 +112,8 @@ print $at, "\n", $out;`;
 const OLDER_TRIP_BYTES = 1000000;
 const SIZE_SCRIPT = 'print -s $ARGV[0]';
 const SHOWN_STEP = 60;
+// A chat left open for days would otherwise draw everything since it opened, each time anything changes.
+const SHOWN_LIMIT = 240;
 const MESSAGE_TEXT = "#FFFFFF";
 const STAMP_GAP_MS = 10 * 60 * 1000;
 const SUGGESTION_LIMIT = 60;
@@ -208,6 +218,8 @@ const LOAD_STUCK_MS = 40000;
 const REMOTE_LOAD_STUCK_MS = 120000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
+const QUEUE_TRIES = 4;
+const QUEUE_RETRY_MS = 3000;
 const QUEUE_IDLE_POLL_MS = 20000;
 const MARKS_POLL_MS = 4000;
 const REMOTE_MARKS_POLL_MS = 20000;
@@ -228,11 +240,8 @@ const PASTE_THUMB = 64;
 const MARKER_CACHE_LIMIT = 20000;
 const DRAFT_EDIT_MAX_ROWS = 14;
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
-// Claude Code's own prompt box: a ❯ line between two rules. When it's not on screen, a full-screen command
-// (/usage, /config…) is open and anything pasted lands in that screen instead.
 // Claude Code's own /btw panel: closing it never loses anything, so it is always safe to Esc.
 const SIDE_PANEL_HINT = /x to clear history · esc to close|c to copy · f to fork/;
-const PROMPT_BOX = /─{8,}\s*\n\s*❯[^\n]*\n\s*─{8,}/;
 const USAGE_COMMAND = /^\/usage\s*$/;
 const BTW_COMMAND = /^\/btw(?:\s+([\s\S]*))?$/;
 const SCREEN_COMMANDS = /^\/(config|settings|resume|mcp|status|agents|permissions|hooks|plugin|doctor|login|ide|theme|model)\s*$/;
@@ -313,7 +322,7 @@ export default class ClaudeChat extends View {
     if (this.isLoading && !checking()) this.logSend("reloaded while reading the transcript", "starting over");
     // Saving or installing a mod reloads it in place: work that was under way never finishes, but the marks it left on
     // this object stay, and would block the same work for good.
-    Object.assign(this, { load: null, isLoading: false, isStale: false, isAnswering: false, isAskSending: false, isQueuePolling: false, isReleasing: false, isSyncingMarks: false, tailStart: 0, older: null, lastShown: null, foundId: null });
+    Object.assign(this, { load: null, isLoading: false, isStale: false, isAnswering: false, isAskSending: false, isQueuePolling: false, isReleasing: false, isSyncingMarks: false, sendLine: Promise.resolve(), claimed: new Set(), tailStart: 0, older: null, lastShown: null, foundId: null });
     this.pending = [];
     this.held = [];
     this.size = { width: 600, height: 800 };
@@ -390,6 +399,7 @@ export default class ClaudeChat extends View {
       this.commands = machineOf(this.terminal) ? await loadCommands(home(), null) : await loadCommands(home(), cwd);
       cx.notify();
     });
+    this.resumeSending(cx);
     this.refresh(cx);
     cx.timer.every(REFRESH_FALLBACK_MS, (cx) => {
       if (this.isQuiet() && Date.now() - (this.lastQuietRefresh ?? 0) < QUIET_REFRESH_MS) return;
@@ -915,7 +925,7 @@ export default class ClaudeChat extends View {
       if (!machineOf(this.terminal)) this.watch(cx, path);
     }
     this.isLoading = true;
-    const load = { aliveAt: Date.now() };
+    const load = { aliveAt: Date.now(), startedAt: Date.now() };
     this.load = load;
     cx.spawn(async (cx) => {
       let isFirstLoad = false;
@@ -926,10 +936,11 @@ export default class ClaudeChat extends View {
         if (isFirstLoad && machineOf(this.terminal)) await this.startAtTail(path);
         await this.readNewLines(path, target, load);
         if (this.load !== load || this.path !== path) return;
-        this.readAt = Date.now();
+        this.readAt = load.startedAt;
         this.transcript = target;
         if (isFirstLoad) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
         if (isFirstLoad && this.drop === "find") this.loadOlder(cx);
+        this.dropFarBack();
         this.settlePending();
         this.measureImages(cx);
         this.syncPaneName();
@@ -942,6 +953,7 @@ export default class ClaudeChat extends View {
         // What a first load had read so far is dropped, so the next one reads from the start.
         if (isFirstLoad) Object.assign(this, { bytesRead: 0, isSkippingPartialLine: false });
         // A new session writes its transcript only once it gets its first message.
+        if (/No such file/.test(String(error))) this.readAt = load.startedAt;
         this.error = /No such file/.test(String(error)) ? null : `Couldn't read the transcript: ${error}`;
       } finally {
         if (this.load === load) this.isLoading = false;
@@ -954,10 +966,48 @@ export default class ClaudeChat extends View {
     });
   }
 
+  // Only while you're at the bottom: messages you scrolled up to read, or asked for, stay.
+  dropFarBack() {
+    const count = this.transcript.items.length;
+    if (this.isPinned && this.lastShown === null && count - this.firstShown > SHOWN_LIMIT) this.firstShown = count - SHOWN_STEP;
+  }
+
+  // Each message in the transcript answers for one that was sent. Ones that were there before the send don't count, so
+  // saying "yes" twice still notices when the second one goes missing.
   settlePending() {
-    const normal = (text) => text.replace(/\s+/g, " ").trim();
-    const sent = new Set(this.transcript.items.filter((i) => i.kind === ItemKind.User).map((i) => normal(i.text)));
-    this.pending = this.pending.filter((p) => !sent.has(normal(p.text)));
+    if (this.pending.length === 0) return;
+    const recent = this.transcript.items.filter((i) => i.kind === ItemKind.User).slice(-RECENT_MESSAGES);
+    this.pending = this.pending.filter((p) => {
+      const isIt = (i) => !p.known.includes(i.id) && !this.claimed.has(i.id) && isSameMessage(i.text, p.text);
+      const found = recent.find(isIt);
+      if (found?.text.trim() === p.text) this.claimed.add(found.id);
+      const queued = found || p.isQueued ? null : this.transcript.enqueued.find(isIt);
+      if (queued) {
+        this.claimed.add(queued.id);
+        p.isQueued = true;
+      }
+      return !found;
+    });
+    this.savePending();
+  }
+
+  savePending() {
+    const saved = this.pending.map(({ id, text, at, isMidTurn, isFailed, known, startedAt }) => ({ id, text, at, isMidTurn, isFailed, known, startedAt }));
+    if (saved.length > 0 || shared(sendingKey(this.terminal))) setShared(sendingKey(this.terminal), saved.length > 0 ? saved : null);
+  }
+
+  // Messages that were on their way when the panel was reloaded or Herdr closed. The old send may still land, so one
+  // is sent again only once that must be over and the transcript doesn't have it.
+  resumeSending(cx) {
+    this.pending = shared(sendingKey(this.terminal)) ?? [];
+    for (const message of this.pending.filter((p) => !p.isFailed)) {
+      if (Date.now() - Date.parse(message.at) > RESEND_AGE_LIMIT_MS) {
+        this.giveUpSending(message, cx);
+        continue;
+      }
+      const wait = message.startedAt ? Math.max(0, message.startedAt + SEND_LIMIT_MS - Date.now()) : 0;
+      this.sendAgainAfter(wait, message, cx, 1);
+    }
   }
 
   // The conversation's last child is an empty marker, so revealing it shows the true bottom: the typing dots,
@@ -1018,6 +1068,21 @@ export default class ClaudeChat extends View {
     this.suggestions = [];
     this.draft.focus();
     cx.notify();
+  }
+
+  // Saved at once, or a reload right after would bring back a message that was already sent.
+  clearDraft() {
+    this.draft.set_value("");
+    this.hasDraft = false;
+    this.saveDraft();
+  }
+
+  // Text that didn't go out returns to the box, above anything typed there since.
+  putBack(text) {
+    const current = this.draft.value();
+    this.draft.set_value(current.trim() ? `${text}\n${current}` : text);
+    this.hasDraft = true;
+    this.saveDraft();
   }
 
   draftKey() {
@@ -1193,18 +1258,28 @@ export default class ClaudeChat extends View {
     this.sendText(message.text, cx);
   }
 
-  async isPromptBoxShowing() {
-    const screen = await hc(["read", this.terminal, "--lines", "12"]);
-    return PROMPT_BOX.test(screen.stdout ?? "");
+  async readScreen() {
+    return (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
   }
 
-  async clearOpenScreen() {
-    if (await this.isPromptBoxShowing()) return true;
-    const screen = (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
-    if (this.agent()?.status === "blocked" && !SIDE_PANEL_HINT.test(screen)) return false;
+  // The message box in the terminal, or null when something else is open there that a message must not go into.
+  async openBox(isMidTurn) {
+    const screen = await this.readScreen();
+    const box = readBox(screen);
+    if (box || isMidTurn) return box;
+    if (this.agent()?.status === "blocked" && !SIDE_PANEL_HINT.test(screen)) return null;
     await hc(["keys", this.terminal, "esc"]);
     await exec("sleep", ["0.4"]);
-    return this.isPromptBoxShowing();
+    return readBox(await this.readScreen());
+  }
+
+  // Empties the box and returns what a person had left in it. Claude's own gray hint looks the same on screen but
+  // doesn't go away when cleared.
+  async emptyBox(box) {
+    if (!box.text || isHint(box.text)) return "";
+    await hc(["keys", this.terminal, ...Array(box.rows * 2 + 2).fill("ctrl+u")]);
+    const after = readBox(await this.readScreen());
+    return after?.text === box.text ? "" : box.text;
   }
 
   // Same shape claude-chat-bar reopens when its handle resizes the sheet (sheetLayout is kept in step there).
@@ -1288,19 +1363,21 @@ export default class ClaudeChat extends View {
     if (!text || !this.terminal) return;
     const ask = this.currentAsk();
     const permission = this.currentPermission();
+    const restore = () => this.putBack(text);
     if (ask?.input.questions.length === 1 || permission) {
-      this.draft.set_value("");
-      this.hasDraft = false;
-      if (permission) this.answerPrompt(permission, denyOutput(text), cx);
-      else this.sendAsk(ask, [{ picked: [], other: text }], cx);
+      this.clearDraft();
+      if (permission) this.answerPrompt(permission, denyOutput(text), cx, restore);
+      else this.sendAsk(ask, [{ picked: [], other: text }], cx, restore);
       return;
     }
     if (this.dialog) {
-      this.draft.set_value("");
-      this.hasDraft = false;
+      this.clearDraft();
       cx.spawn(async (cx) => {
-        const result = await hc(["send", "--force", this.terminal, text]);
-        if (result.code !== 0) this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
+        const result = await hc(["send", "--force", this.terminal, "--", text]).catch((error) => ({ code: 1, stderr: String(error) }));
+        if (result.code !== 0) {
+          this.error = `Couldn't answer: ${(result.stderr || result.stdout).trim()}`;
+          restore();
+        }
         cx.notify();
       });
       return;
@@ -1309,8 +1386,7 @@ export default class ClaudeChat extends View {
       this.send(cx);
       return;
     }
-    this.draft.set_value("");
-    this.hasDraft = false;
+    this.clearDraft();
     this.suggestions = [];
     this.hold(text, cx);
   }
@@ -1353,7 +1429,7 @@ export default class ClaudeChat extends View {
   }
 
   // The hook waits for a file holding the request id on its first line and its decision on the rest.
-  answerPrompt(request, output, cx) {
+  answerPrompt(request, output, cx, onFailed) {
     this.answeredRequestId = request.id;
     this.closeAnsweredSheet(cx);
     cx.notify();
@@ -1363,6 +1439,7 @@ export default class ClaudeChat extends View {
         .catch((error) => ({ code: 1, stderr: String(error) }));
       if (result.code !== 0) {
         this.answeredRequestId = null;
+        onFailed?.();
         this.error = `Couldn't answer: ${(result.stderr || result.stdout || "").trim()}`;
       }
       cx.notify();
@@ -1428,17 +1505,28 @@ export default class ClaudeChat extends View {
     this.queueCall(cx, QueueOp.Add, JSON.stringify(entry)).then((result) => {
       if (result) return;
       this.held = this.held.filter((h) => h.id !== entry.id);
-      this.draft.set_value(text);
-      this.hasDraft = true;
+      this.putBack(text);
       cx.notify();
     });
   }
 
+  async repeated(tries, act, cx) {
+    for (let left = tries - 1; ; left -= 1) {
+      try {
+        return await act();
+      } catch (error) {
+        if (left <= 0) throw error;
+        await new Promise((resolve) => cx.timer.after(QUEUE_RETRY_MS, resolve));
+      }
+    }
+  }
+
   // Every chat on every Mac polls the same queue file; the file's lock makes sure only one of them gets each message.
   async queueCall(cx, op, arg) {
+    const callId = op === QueueOp.List ? "" : newCallId();
     const terminal = this.terminal;
     try {
-      const result = await queueOp(terminal, op, arg);
+      const result = await this.repeated(op === QueueOp.List ? 1 : QUEUE_TRIES, () => queueOp(terminal, op, arg, callId), cx);
       if (terminal === this.terminal) this.held = result.queue;
       cx.notify();
       return result;
@@ -1464,7 +1552,7 @@ export default class ClaudeChat extends View {
   }
 
   releaseHeld(cx) {
-    if (this.held.length === 0 || this.isReleasing || this.agent()?.status === "working") return;
+    if (this.held.length === 0 || this.isReleasing || ["working", "blocked"].includes(this.agent()?.status)) return;
     this.isReleasing = true;
     this.queueCall(cx, QueueOp.Next)
       .then((result) => { if (result?.taken) this.sendText(result.taken.text, cx); })
@@ -1482,9 +1570,7 @@ export default class ClaudeChat extends View {
   editHeld(id, cx) {
     this.takeHeld(id, cx).then((message) => {
       if (!message) return;
-      const current = this.draft.value().trim();
-      this.draft.set_value(current ? `${message.text}\n${current}` : message.text);
-      this.hasDraft = true;
+      this.putBack(message.text);
       this.draft.focus();
       cx.notify();
     });
@@ -1507,8 +1593,7 @@ export default class ClaudeChat extends View {
   send(cx) {
     const text = this.draft.value().trim();
     if (!text || !this.terminal) return;
-    this.draft.set_value("");
-    this.hasDraft = false;
+    this.clearDraft();
     this.suggestions = [];
     this.sendText(text, cx);
   }
@@ -1536,74 +1621,104 @@ export default class ClaudeChat extends View {
       this.setUsageOpen(true, cx);
       return;
     }
-    const message = { id: `pending-${Date.now()}`, text, at: new Date().toISOString(), isMidTurn: this.agent()?.status === "working" };
+    this.sentCount = (this.sentCount ?? 0) + 1;
+    const known = [...this.transcript.items.filter((i) => i.kind === ItemKind.User).slice(-RECENT_MESSAGES), ...this.transcript.enqueued]
+      .filter((i) => isSameMessage(i.text, text)).map((i) => i.id);
+    const message = { id: `pending-${Date.now()}-${this.sentCount}`, text, at: new Date().toISOString(), isMidTurn: this.agent()?.status === "working", known };
     this.pending.push(message);
+    this.savePending();
     this.scrollToEnd();
     cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        await this.deliver(message, cx);
-      } catch (error) {
-        await this.settleBrokenSend(message, error, cx);
-      }
-    });
+    this.trySending(message, cx, 0);
   }
 
-  async deliver(message, cx) {
+  // One at a time, so two messages can't be pasted into each other. One that never comes back stops holding up the rest.
+  trySending(message, cx, attempt) {
+    const send = () => new Promise((resolve, reject) => {
+      if (!this.pending.includes(message)) return resolve();
+      message.startedAt = Date.now();
+      this.savePending();
+      cx.timer.after(SEND_LIMIT_MS, () => reject(new Error("no answer")));
+      this.deliver(message, cx, attempt > 0).then(resolve, reject);
+    });
+    this.sendLine = this.sendLine.then(send).catch((error) => this.retrySending(message, error, cx, attempt));
+  }
+
+  async deliver(message, cx, isRetry) {
     const { text } = message;
-    const isClear = message.isMidTurn || (await this.clearOpenScreen());
-    if (!isClear) {
-      this.logSend("not sent: something is open in the terminal", text);
-      this.error = `${this.currentModel().name} is waiting on something in the terminal, so your message wasn't sent. It's back in the box.`;
-      this.pending = this.pending.filter((p) => p !== message);
-      this.draft.set_value(text);
-      cx.notify();
+    message.isMidTurn = this.agent()?.status === "working";
+    const box = await this.openBox(message.isMidTurn);
+    // A send over a slow link can time out after hc pasted the text but before it pressed Enter.
+    if (isRetry && box && (isWhole(box.text, text) || isPastedChip(box.text))) {
+      const pressed = await hc(["keys", this.terminal, "enter"]);
+      if (pressed.code !== 0) throw new Error((pressed.stderr || pressed.stdout).trim());
+      this.logSend("sent by pressing Enter on the half-delivered text", text);
+      this.checkDelivery(message, cx);
       return;
     }
-    const result = await hc(["send", this.terminal, text]);
-    this.logSend(result.code === 0 ? `sent${message.isMidTurn ? " mid-turn" : ""}` : `send failed: ${(result.stderr || result.stdout).trim()}`, text);
-    if (result.code === 0 && SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
-    if (result.code === 0) this.checkDelivery(message, cx);
-    if (result.code !== 0) {
-      this.error = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
-      this.pending = this.pending.filter((p) => p !== message);
-      this.draft.set_value(text);
-      cx.notify();
+    if ((!box && !message.isMidTurn) || (box && isPastedChip(box.text))) {
+      this.logSend("not sent: something is open in the terminal", text);
+      this.returnToBox(message, `${this.currentModel().name} is waiting on something in the terminal, so your message wasn't sent. It's back in the box.`, cx);
+      return;
     }
+    const leftover = box ? await this.emptyBox(box) : "";
+    if (leftover && !isPartOf(leftover, text)) this.putBack(leftover);
+    if (leftover) this.logSend("cleared a draft left in the terminal", leftover);
+    const result = await hc(["send", this.terminal, "--", text]);
+    this.logSend(result.code === 0 ? `sent${message.isMidTurn ? " mid-turn" : ""}` : `send failed: ${(result.stderr || result.stdout).trim()}`, text);
+    if (result.code !== 0) {
+      this.returnToBox(message, `Couldn't send: ${(result.stderr || result.stdout).trim()}`, cx);
+      return;
+    }
+    if (SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
+    this.checkDelivery(message, cx);
   }
 
-  // A send over a slow link can time out after hc pasted the text but before it pressed Enter, so a retry first
-  // finishes a half-delivered send rather than typing it again.
-  async settleBrokenSend(message, error, cx, attempt = 0) {
+  returnToBox(message, error, cx) {
+    this.error = error;
+    this.pending = this.pending.filter((p) => p !== message);
+    this.savePending();
+    this.putBack(message.text);
+    cx.notify();
+  }
+
+  giveUpSending(message, cx) {
+    message.isFailed = true;
+    this.savePending();
+    cx.notify();
+  }
+
+  retrySending(message, error, cx, attempt) {
+    if (!this.pending.includes(message)) return;
     this.logSend(`send failed (try ${attempt + 1}): ${error}`, message.text);
     if (attempt >= SEND_RETRY_DELAYS_MS.length) {
-      message.isFailed = true;
-      cx.notify();
+      this.giveUpSending(message, cx);
       return;
     }
     message.isRetrying = true;
     cx.notify();
-    cx.timer.after(SEND_RETRY_DELAYS_MS[attempt], (cx) => cx.spawn(async (cx) => {
-      if (!this.pending.includes(message)) return;
-      try {
-        if (await this.isInPromptBox(message.text)) {
-          await hc(["keys", this.terminal, "enter"]);
-          this.logSend("sent by pressing Enter on the half-delivered text", message.text);
-          this.checkDelivery(message, cx);
-        } else {
-          await this.deliver(message, cx);
-        }
-      } catch (retryError) {
-        await this.settleBrokenSend(message, retryError, cx, attempt + 1);
-      }
-    }));
+    this.sendAgainAfter(SEND_RETRY_DELAYS_MS[attempt], message, cx, attempt + 1);
   }
 
-  async isInPromptBox(text) {
-    const screen = (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
-    const squash = (value) => value.replace(/\s+/g, " ").trim();
-    const typed = squash(screen.split("\n").find((line) => line.startsWith("❯ "))?.slice(2) ?? "");
-    return typed.length > 0 && squash(text).startsWith(typed.slice(0, 40));
+  // A send that seemed to fail may have arrived, so nothing is sent again until the transcript has been read since.
+  sendAgainAfter(delay, message, cx, attempt, since = Date.now() + delay) {
+    cx.timer.after(delay, (cx) => {
+      if (!this.pending.includes(message)) return;
+      if (message.isQueued) {
+        this.checkDelivery(message, cx);
+        return;
+      }
+      if ((this.readAt ?? 0) >= since || !this.transcriptPath()) {
+        this.trySending(message, cx, attempt);
+        return;
+      }
+      if (Date.now() - since > READ_GIVE_UP_MS) {
+        this.giveUpSending(message, cx);
+        return;
+      }
+      this.refresh(cx);
+      this.sendAgainAfter(READ_WAIT_MS, message, cx, attempt, since);
+    });
   }
 
   // Claude reads a message sent mid-turn only at its next step, which can be minutes away, so it isn't called lost
@@ -1621,9 +1736,8 @@ export default class ClaudeChat extends View {
         this.checkDelivery(message, cx);
         return;
       }
-      message.isFailed = true;
       this.logSend("not seen in the transcript", message.text);
-      cx.notify();
+      this.giveUpSending(message, cx);
     });
   }
 
@@ -1816,7 +1930,7 @@ export default class ClaudeChat extends View {
     this.relayError = null;
     cx.notify();
     cx.spawn(async (cx) => {
-      const result = await hc(["send", this.terminal, message]);
+      const result = await hc(["send", this.terminal, "--", message]).catch((error) => ({ code: 1, stderr: String(error) }));
       if (result.code !== 0) {
         this.relayError = `Couldn't send: ${(result.stderr || result.stdout).trim()}`;
         this.helperDraft.set_value(text);
@@ -2404,10 +2518,10 @@ export default class ClaudeChat extends View {
     });
   }
 
-  copyButton(c, item) {
+  copyCodeButton(c, item) {
     const isCopied = this.copiedId === item.id;
     const code = [...item.text.matchAll(CODE_FENCE)].map((m) => m[1].replace(/\n$/, "")).join("\n\n");
-    return h_flex().id(`copy-${item.id}`).ml(8).mt(3).gap(4).items_center().px(6).py(2).rounded(8)
+    return h_flex().id(`copy-code-${item.id}`).ml(8).mt(3).gap(4).items_center().px(6).py(2).rounded(8)
       .cursor_pointer().hover((s) => s.bg(c.press))
       .tooltip("Copy the code")
       .on_click((_e, cx) => {
@@ -2460,7 +2574,7 @@ export default class ClaudeChat extends View {
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
       .when(!card && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
         (el) => el.child(this.answerBubble(c, question.answer)))
-      .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
+      .when(item.text.includes("```"), (el) => el.child(this.copyCodeButton(c, item)));
   }
 
   // Picks sent with the card's button start with its action label; any other reply leaves the suggested ticks as they were.
@@ -3121,8 +3235,8 @@ export default class ClaudeChat extends View {
     if (this.drop === "questions" && this.waitingQuestions().length === 0) this.setDropOpen(null, cx);
   }
 
-  sendAsk(step, answers, cx) {
-    this.answerPrompt(step, askOutput(step.input.questions, answers), cx);
+  sendAsk(step, answers, cx, onFailed) {
+    this.answerPrompt(step, askOutput(step.input.questions, answers), cx, onFailed);
   }
 
   askCard(c, step, place) {

@@ -15,19 +15,30 @@ until mkdir "$f.lock" 2>/dev/null; do
   sleep 0.05
 done
 trap 'rmdir "$f.lock"' EXIT
-case "$1" in
-  add) printf '%s\\n' "$3" >> "$f" ;;
+# What was done under which call id, so a call repeated because its answer got lost gets the same answer again.
+done="$f.done"; touch "$done"
+again=""
+[ -n "$5" ] && again=$(grep -F "$5 " "$done" | head -n 1)
+note() { [ -n "$5" ] && { tail -n 50 "$done"; printf '%s %s\\n' "$5" "$6"; } > "$done.tmp" && mv "$done.tmp" "$done"; }
+if [ -n "$again" ]; then
+  [ "$1" = add ] || printf '%s\\n' "\${again#* }"
+else case "$1" in
+  add) printf '%s\\n' "$3" >> "$f"; note "$1" "$2" "$3" "$4" "$5" "" ;;
   take)
-    grep -F "\\"id\\":\\"$3\\"" "$f" | head -n 1
-    grep -v -F "\\"id\\":\\"$3\\"" "$f" > "$f.tmp"; mv "$f.tmp" "$f" ;;
+    line=$(grep -F "\\"id\\":\\"$3\\"" "$f" | head -n 1)
+    grep -v -F "\\"id\\":\\"$3\\"" "$f" > "$f.tmp"; mv "$f.tmp" "$f"
+    printf '%s\\n' "$line"
+    [ -n "$line" ] && note "$1" "$2" "$3" "$4" "$5" "$line" ;;
   next)
     now=$(date +%s); last=$(cat "$f.sent" 2>/dev/null || echo 0)
     if [ -s "$f" ] && [ $((now - last)) -ge "$4" ]; then
-      head -n 1 "$f"
+      line=$(head -n 1 "$f")
+      printf '%s\\n' "$line"
       tail -n +2 "$f" > "$f.tmp"; mv "$f.tmp" "$f"
       echo "$now" > "$f.sent"
+      note "$1" "$2" "$3" "$4" "$5" "$line"
     fi ;;
-esac
+esac; fi
 printf '${MARK.trim()}\\n'
 cat "$f"
 `;
@@ -43,6 +54,8 @@ const parseEntries = (text) => text.split("\n").filter(Boolean).flatMap((line) =
   }
 });
 
+export const newCallId = () => `call-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
 export const newQueueEntry = (text) => ({
   id: `held-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   text,
@@ -50,10 +63,11 @@ export const newQueueEntry = (text) => ({
 });
 
 // `next` takes the first entry, unless another Mac sent one in the last few seconds and Claude hasn't picked it up yet.
-export async function queueOp(terminal, op, arg = "") {
+// A `callId` makes a change safe to repeat when its answer never came: it is made once.
+export async function queueOp(terminal, op, arg = "", callId = "") {
   const machine = terminal.includes("/") ? terminal.split("/")[0] : null;
   const id = machine ? terminal.slice(machine.length + 1) : terminal;
-  const args = ["-c", QUEUE_SCRIPT, "queue", op, id, arg, String(SEND_GAP_S)];
+  const args = ["-c", QUEUE_SCRIPT, "queue", op, id, arg, String(SEND_GAP_S), callId];
   const result = await exec("/bin/sh", args, { on: machine, timeout: 15000 });
   if (result.code !== 0) throw new Error(result.stderr.trim() || `queue ${op} exited ${result.code}`);
   const at = result.stdout.indexOf(MARK);

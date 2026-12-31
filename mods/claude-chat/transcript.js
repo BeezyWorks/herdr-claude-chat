@@ -20,7 +20,7 @@ const DELIVERED_ELSEWHERE = /^This agent's report was delivered/;
 
 // A helper's own transcript is all sidechain lines, so its viewer keeps them.
 export const emptyTranscript = ({ isSidechainKept = false } = {}) => ({
-  items: [], stepsById: new Map(), helpers: new Map(), scripts: new Map(), lineCount: 0, title: null,
+  items: [], enqueued: [], stepsById: new Map(), helpers: new Map(), scripts: new Map(), lineCount: 0, title: null,
   outputTokens: new Map(), usageByMessage: new Map(), isSidechainKept, isTurnOver: false,
 });
 
@@ -43,6 +43,10 @@ function addEntry(transcript, entry) {
   if (entry.type === "system" && entry.subtype === "turn_duration") transcript.isTurnOver = true;
   if (entry.type === "user" || entry.type === "assistant" || entry.type === "queue-operation") transcript.isTurnOver = false;
   if (entry.type === "queue-operation" && typeof entry.content === "string" && addAgentMessage(transcript, entry.content, entry)) return;
+  // Claude Code has it, and reads it at its next step.
+  if (entry.type === "queue-operation" && entry.operation === "enqueue" && typeof entry.content === "string") {
+    transcript.enqueued.push({ id: `enqueued-${entry.timestamp}-${transcript.enqueued.length}`, text: entry.content });
+  }
   if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
     const prompt = String(entry.attachment.prompt ?? "");
     if (addAgentMessage(transcript, prompt, entry) || addSessionMessage(transcript, prompt, entry)) return;

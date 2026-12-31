@@ -1,0 +1,9 @@
+{
+  "name": "herdr-claude-chat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:mine": "MY_TRANSCRIPTS=1 node --test test/transcript.test.js"
+  }
+}

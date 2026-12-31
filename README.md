@@ -56,3 +56,9 @@ Without it, local sessions still open as chats.
 
 The chat panel runs on the Mac you're sitting at, even when the Claude session is on a remote machine. So voice always uses your local mic.
 The hooks have to be on the machine where Claude runs, so run `install.sh` there too.
+
+## Tests
+
+`npm test` (about a minute) runs the real panel code and its real shell scripts against a pretend Herdr, Claude and clock (`test/support/rig.js`):
+broken links, reloads mid-send, permission prompts, two Macs at once, and whole days of random use. Run it before `install.sh`.
+`npm run test:mine` also opens copies of your own latest chats; it prints only counts.
