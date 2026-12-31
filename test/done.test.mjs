@@ -46,3 +46,10 @@ test("each ↩ starts an ask answered by the next line", () => {
 test("plain prose stays an ordinary bubble", () => {
   assert.equal(parseDone("Done. The choice you pick now stays blue.\n\nIt's pushed, and the air has it too."), null);
 });
+
+test("Your check is kept for the person to answer, and Not tried is a chip", () => {
+  const done = parseDone("Cards\n- **One** thing\nYour check: Does it look right?\nNot tried: a dropped link\nShipped: pushed");
+  assert.equal(done.check, "Does it look right?");
+  assert.deepEqual(done.unchecked, ["a dropped link"]);
+  assert.equal(done.kind, DoneKind.Receipt);
+});

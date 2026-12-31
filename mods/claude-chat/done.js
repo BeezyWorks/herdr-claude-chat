@@ -3,12 +3,14 @@
 //   fix     — "Was: …", "Why: …", "Now: …"
 //   asks    — "↩ <the ask>" then the answer on the next line, once per ask
 //   line    — just the title, with "Checked:" / "Shipped:" chips
-// Any layout takes "Checked: …", "Not checked: …" and "Shipped: …", split on " · " into chips.
+// Any layout takes "Checked: …", "Not tried: …" and "Shipped: …", split on " · " into chips, and "Your check: <question>"
+// for something only the person can confirm, answered with the bubble's "> → " choices inside the card.
 // A ✅ bubble with none of these lines stays an ordinary bubble.
 
 export const DoneKind = Object.freeze({ Receipt: "receipt", Fix: "fix", Asks: "asks", Line: "line" });
 
-const FIELD = /^(try|was|why|now|checked|not checked|shipped):\s*(.*)$/i;
+const FIELD = /^(try|was|why|now|checked|not checked|not tried|shipped|your check):\s*(.*)$/i;
+export const YOUR_CHECK = /^your check:/im;
 const ASK = /^↩\s*(.+)$/;
 const BULLET = /^[-•*]\s+(.+)$/;
 
@@ -16,7 +18,7 @@ const chipsOf = (text) => text.split(/\s+·\s+|;\s*/).map((part) => part.trim())
 
 export function parseDone(body) {
   const [first = "", ...lines] = body.split("\n");
-  const done = { title: first.trim(), subtitle: "", try: "", was: "", why: "", now: "", checked: [], unchecked: [], shipped: [], bullets: [], asks: [], notes: [] };
+  const done = { title: first.trim(), subtitle: "", try: "", was: "", why: "", now: "", check: "", checked: [], unchecked: [], shipped: [], bullets: [], asks: [], notes: [] };
   let hasField = false;
   for (const raw of lines) {
     const line = raw.trim();
@@ -29,7 +31,8 @@ export function parseDone(body) {
       hasField = true;
       const key = field[1].toLowerCase();
       if (key === "checked") done.checked.push(...chipsOf(field[2]));
-      else if (key === "not checked") done.unchecked.push(...chipsOf(field[2]));
+      else if (key === "your check") done.check = field[2].trim();
+      else if (key === "not checked" || key === "not tried") done.unchecked.push(...chipsOf(field[2]));
       else if (key === "shipped") done.shipped.push(...chipsOf(field[2]));
       else done[key] = field[2].trim();
     } else if (ask) {

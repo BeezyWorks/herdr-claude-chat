@@ -13,7 +13,7 @@ import { readDialog, keysToChoose } from "./prompt.js";
 import { parseRequest, isAsk, emptyAnswer, isAnswered, pick, askOutput, allowOutput, denyOutput, describeRequest, suggestionLabel } from "./ask.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
-import { parseDone, DoneKind } from "./done.js";
+import { parseDone, DoneKind, YOUR_CHECK } from "./done.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
 import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
 import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
@@ -137,6 +137,7 @@ const parseMarkers = (text) => {
     if (["❗", "❓", "⏳", "✅", "💭"].includes(match[1]) && match[2].trim()) lead.push(match[2].trim());
     body = body.slice(match[0].length);
   }
+  if (marks.isDone && YOUR_CHECK.test(body)) marks.isQuestion = true;
   // Answer options may also come after the question, one "> → option" line each.
   const trailing = [...body.matchAll(OPTION_LINE)].map((m) => m[1].trim());
   const unquoted = body.replace(OPTION_LINE, "").trim();
@@ -2213,7 +2214,7 @@ export default class ClaudeChat extends View {
     const { card, status, draftTo } = splitMarkers(item.text);
     const done = isDone && !card && !status ? parseDone(body) : null;
     const bubble = card ? this.findingsCard(c, item, { title: card, body, options, question })
-      : done ? this.doneCard(c, item, done)
+      : done ? this.doneCard(c, item, done, { options, question })
       : status ? this.statusCard(c, item, status, body)
       : draftTo ? this.draftCard(c, item, draftTo, body)
       : IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
@@ -2238,9 +2239,9 @@ export default class ClaudeChat extends View {
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item))
         .when(!this.helper, (el) => el.child(this.copyButton(c, item)).child(this.pinButton(c, item)))
         .when(!card && !isProgress && !this.helper, (el) => el.child(this.explainButton(c, item))))
-      .when(!card && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
+      .when(!card && !done && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
-      .when(!card && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
+      .when(!card && !done && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
         (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyButton(c, item)));
   }
@@ -2449,15 +2450,25 @@ export default class ClaudeChat extends View {
       .child(div().text_size(11.5).text_color(c.text).child(label));
     const shipped = (label) => div().px(8).py(2).rounded(9).bg(c.field).border_1().border_color(c.hairline)
       .text_size(11.5).text_color(c.meta).child(label);
-    return [...done.checked.map((l) => chip(l, true)), ...done.unchecked.map((l) => chip(l, false)), ...done.shipped.map(shipped)];
+    return [...done.checked.map((l) => chip(l, true)), ...done.unchecked.map((l) => chip(`Not tried: ${l}`, false)), ...done.shipped.map(shipped)];
   }
 
-  doneCard(c, item, done) {
+  doneCard(c, item, done, { options, question }) {
     const markdown = (key, text) => TextView.markdown(`dn-${item.id}-${key}`, linkTickets(text, this.ticketConfig())).selectable(true);
-    const chips = this.doneChips(c, done);
+    const answer = question?.answer ? splitReply(question.answer.text).body.trim() : null;
+    const isChecked = Boolean(done.check) && Boolean(question?.isAnswered);
+    const seen = isChecked ? { ...done, checked: [...done.checked, `Seen by you${answer ? `: ${answer}` : ""}`] } : done;
+    const chips = this.doneChips(c, seen);
+    const checkRow = done.check && !isChecked
+      ? v_flex().mx(12).mb(8).px(11).py(8).rounded(12).border_2().border_color(c.blue)
+        .child(h_flex().gap(8).items_start()
+          .child(div().flex_none().pt(1).text_size(10.5).font_semibold().text_color(c.blue).child("YOUR CHECK"))
+          .child(div().flex_1().min_w(0).text_size(13.5).text_color(c.text).child(markdown("chk", done.check))))
+        .child(this.optionButtons(c, item, options, false, null))
+      : null;
     const check = (size, tint) => div().flex_none().size(size).rounded(size / 2).bg(tint).flex().items_center().justify_center()
       .child(svg("mods/claude-chat/icons/check.svg").size(size * 0.6).text_color(MESSAGE_TEXT));
-    if (done.kind === DoneKind.Line) {
+    if (done.kind === DoneKind.Line && !checkRow) {
       return h_flex().max_w(this.bubbleWidth()).flex_wrap().gap(6).items_center().px(12).py(8).rounded(18).bg(c.theirs)
         .child(check(18, c.green))
         .child(div().text_size(13.5).text_color(c.text).child(markdown("t", done.title)))
@@ -2489,6 +2500,7 @@ export default class ClaudeChat extends View {
         .child(markdown("b", done.bullets.map((b) => `- ${b}`).join("\n")))))
       .when(done.asks.length > 0, (el) => el.child(v_flex().mx(6).mb(6).rounded(14).overflow_hidden().bg(c.field).children(done.asks.map(askRow))))
       .when(done.notes.length > 0, (el) => el.child(div().px(14).pb(8).text_size(13).text_color(c.text).child(markdown("n", done.notes.join("\n\n")))))
+      .when(Boolean(checkRow), (el) => el.child(checkRow))
       .when(chips.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).px(12).py(8).border_t_1().border_color(c.hairline).bg(c.header).children(chips)));
   }
 
