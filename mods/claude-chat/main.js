@@ -184,6 +184,10 @@ const USAGE_SHEET_HEIGHT = 470;
 const SHEETS_KEY = "claude-chat.sheets";
 const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 const DELIVERY_WAIT_MS = 20000;
+const DELIVERY_FRESH_MS = 10000;
+// Longer than the slowest single piece of a read can take.
+const LOAD_STUCK_MS = 40000;
+const REMOTE_LOAD_STUCK_MS = 120000;
 const HELD_CHECK_MS = 800;
 const QUEUE_POLL_MS = 2000;
 const QUEUE_IDLE_POLL_MS = 20000;
@@ -276,6 +280,10 @@ export default class ClaudeChat extends View {
         this.isHostResolved = true;
       }).catch((error) => console.log(`claude-chat: couldn't place the session's Mac: ${error}`));
     }
+    if (this.isLoading && !checking()) this.logSend("reloaded while reading the transcript", "starting over");
+    // Saving or installing a mod reloads it in place: work that was under way never finishes, but the marks it left on
+    // this object stay, and would block the same work for good.
+    Object.assign(this, { load: null, isLoading: false, isStale: false, isAnswering: false, isAskSending: false, isQueuePolling: false, isReleasing: false, isSyncingMarks: false });
     this.pending = [];
     this.held = [];
     this.size = { width: 600, height: 800 };
@@ -646,7 +654,7 @@ export default class ClaudeChat extends View {
 
   // Complete lines not yet parsed. A remote session's transcript is on its machine.
   // Parses into `transcript` and returns how many lines it read.
-  async readNewLines(path, transcript) {
+  async readNewLines(path, transcript, load = null) {
     // A long session's transcript passes fs.readFile's 64 MB limit and hc exec's 8 MB output cap, so it comes over in
     // pieces by byte offset, only what's new; each piece ends at a whole line, and is parsed before the next is read so
     // the whole file is never held at once.
@@ -656,6 +664,8 @@ export default class ClaudeChat extends View {
       const isSkippingPartial = Boolean(this.isSkippingPartialLine);
       this.isSkippingPartialLine = false;
       const { bytes, text } = await this.readChunk(machine, path, isSkippingPartial);
+      if (load && this.load !== load) return count;
+      if (load) load.aliveAt = Date.now();
       if (bytes === 0) return count;
       this.bytesRead += bytes;
       const lines = text.split("\n").slice(0, -1);
@@ -687,10 +697,12 @@ export default class ClaudeChat extends View {
       this.path = null;
       this.setChatFlag("on");
     }
-    if (this.isLoading) {
+    if (this.isLoading && Date.now() - this.load.aliveAt < (machineOf(this.terminal) ? REMOTE_LOAD_STUCK_MS : LOAD_STUCK_MS)) {
       this.isStale = true;
       return;
     }
+    // A read that never came back: start over, since how far it got is unknown.
+    if (this.isLoading) this.path = null;
     const path = this.transcriptPath();
     if (!path) {
       this.error = "Waiting for this Claude session to start. Send it a message to begin.";
@@ -704,14 +716,18 @@ export default class ClaudeChat extends View {
       if (!machineOf(this.terminal)) this.watch(cx, path);
     }
     this.isLoading = true;
+    const load = { aliveAt: Date.now() };
+    this.load = load;
     cx.spawn(async (cx) => {
+      let isFirstLoad = false;
       try {
         // A first load builds the transcript out of sight: drawing it half-read would draw every message so far.
-        const isFirstLoad = this.transcript.items.length === 0;
+        isFirstLoad = this.transcript.items.length === 0;
         const target = isFirstLoad ? emptyTranscript() : this.transcript;
         if (isFirstLoad && machineOf(this.terminal)) await this.startAtTail(path);
-        await this.readNewLines(path, target);
-        if (this.path !== path) return;
+        await this.readNewLines(path, target, load);
+        if (this.load !== load || this.path !== path) return;
+        this.readAt = Date.now();
         this.transcript = target;
         if (isFirstLoad) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
         this.settlePending();
@@ -722,13 +738,16 @@ export default class ClaudeChat extends View {
         this.error = null;
         this.stickToBottom();
       } catch (error) {
+        if (this.load !== load) return;
+        // What a first load had read so far is dropped, so the next one reads from the start.
+        if (isFirstLoad) Object.assign(this, { bytesRead: 0, isSkippingPartialLine: false });
         // A new session writes its transcript only once it gets its first message.
         this.error = /No such file/.test(String(error)) ? null : `Couldn't read the transcript: ${error}`;
       } finally {
-        this.isLoading = false;
+        if (this.load === load) this.isLoading = false;
         cx.notify();
       }
-      if (this.isStale) {
+      if (this.isStale && !this.isLoading) {
         this.isStale = false;
         this.refresh(cx);
       }
@@ -1386,6 +1405,12 @@ export default class ClaudeChat extends View {
     cx.timer.after(DELIVERY_WAIT_MS, (cx) => {
       if (!this.pending.includes(message)) return;
       if (this.agent()?.status === "working") {
+        this.checkDelivery(message, cx);
+        return;
+      }
+      // Not having read the transcript since says nothing about the message, and "try again" would send it twice.
+      if ((this.readAt ?? 0) < Date.now() - DELIVERY_FRESH_MS) {
+        this.refresh(cx);
         this.checkDelivery(message, cx);
         return;
       }
