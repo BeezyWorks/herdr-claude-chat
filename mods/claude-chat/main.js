@@ -14,6 +14,7 @@ import { readDialog, keysToChoose } from "./prompt.js";
 import { parseRequest, isAsk, emptyAnswer, isAnswered, pick, askOutput, allowOutput, denyOutput, describeRequest, suggestionLabel } from "./ask.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
+import { parseDone, DoneKind, YOUR_CHECK } from "./done.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
 import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
 import { readBox, isHint, isPastedChip, isWhole, isPartOf, isSameMessage } from "./sending.js";
@@ -169,6 +170,7 @@ const parseMarkers = (text) => {
     if (["❗", "❓", "⏳", "✅", "💭"].includes(match[1]) && match[2].trim()) lead.push(match[2].trim());
     body = body.slice(match[0].length);
   }
+  if (marks.isDone && YOUR_CHECK.test(body)) marks.isQuestion = true;
   // Answer options may also come after the question, one "> → option" line each.
   const trailing = [...body.matchAll(OPTION_LINE)].map((m) => m[1].trim());
   const unquoted = body.replace(OPTION_LINE, "").trim();
@@ -2605,7 +2607,9 @@ export default class ClaudeChat extends View {
     if (updates.length > 0 && !body) return this.updateLine(c, item, updates);
     const question = isQuestion ? this.questionState(item) : null;
     const { card, status, draftTo } = splitMarkers(item.text);
+    const done = isDone && !card && !status ? parseDone(body) : null;
     const bubble = card ? this.findingsCard(c, item, { title: card, body, options, question })
+      : done ? this.doneCard(c, item, done, { options, question })
       : status ? this.statusCard(c, item, status, body)
       : draftTo ? this.draftCard(c, item, draftTo, body)
       : IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
@@ -2625,14 +2629,14 @@ export default class ClaudeChat extends View {
       .when(Boolean(pin), (el) => el.child(tag("mods/claude-chat/icons/pin.svg", c.blue, `Pinned · ${pin}`)))
       .when(Boolean(question), (el) => el.child(tag("mods/claude-chat/icons/question.svg", question.isAnswered ? c.meta : c.blue,
         question.isAnswered ? "Answered" : "Waiting on you")))
-      .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
+      .when(isDone && !done, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item))
         .when(!this.helper, (el) => el.child(this.copyButton(c, item)).child(this.pinButton(c, item)))
         .when(!card && !isProgress && !this.helper, (el) => el.child(this.explainButton(c, item))))
-      .when(!card && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
+      .when(!card && !done && Boolean(question) && (options.length > 0 || !question.isAnswered), (el) => el.child(this.optionButtons(c, item, options, question.isAnswered,
         question.answer ? splitReply(question.answer.text).body.trim() : null)))
-      .when(!card && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
+      .when(!card && !done && Boolean(question?.answer) && !options.includes(splitReply(question?.answer?.text ?? "").body.trim()),
         (el) => el.child(this.answerBubble(c, question.answer)))
       .when(item.text.includes("```"), (el) => el.child(this.copyCodeButton(c, item)));
   }
@@ -2834,6 +2838,67 @@ export default class ClaudeChat extends View {
           .when(Boolean(subtitle), (el) => el.child(div().text_size(12).text_color(c.meta).child(subtitle)))));
   }
 
+  doneChips(c, done) {
+    const chip = (label, isChecked) => h_flex().gap(4).items_center().px(8).py(2).rounded(9)
+      .bg(isChecked === false ? c.amberWash : c.field).border_1().border_color(isChecked === false ? c.important : c.hairline)
+      .child(div().text_size(11.5).font_semibold().text_color(isChecked === false ? c.amber : c.green).child(isChecked === false ? "–" : "✓"))
+      .child(div().text_size(11.5).text_color(c.text).child(label));
+    const shipped = (label) => div().px(8).py(2).rounded(9).bg(c.field).border_1().border_color(c.hairline)
+      .text_size(11.5).text_color(c.meta).child(label);
+    return [...done.checked.map((l) => chip(l, true)), ...done.unchecked.map((l) => chip(`Not tried: ${l}`, false)), ...done.shipped.map(shipped)];
+  }
+
+  doneCard(c, item, done, { options, question }) {
+    const markdown = (key, text) => TextView.markdown(`dn-${item.id}-${key}`, linkTickets(text, this.ticketConfig())).selectable(true);
+    const answer = question?.answer ? splitReply(question.answer.text).body.trim() : null;
+    const isChecked = Boolean(done.check) && Boolean(question?.isAnswered);
+    const chips = this.doneChips(c, done);
+    const checkRow = done.check
+      ? v_flex().mx(12).mb(8).px(11).py(8).rounded(12).border_2().border_color(isChecked ? c.hairline : c.blue)
+        .child(h_flex().gap(8).items_start()
+          .child(div().flex_none().pt(1).text_size(10.5).font_semibold().text_color(isChecked ? c.green : c.blue).child(isChecked ? "YOU CHECKED" : "YOUR CHECK"))
+          .child(div().flex_1().min_w(0).text_size(13.5).text_color(c.text).child(markdown("chk", done.check))))
+        .when(options.length > 0 || !isChecked, (el) => el.child(this.optionButtons(c, item, options, isChecked, answer)))
+        .when(isChecked && !options.includes(answer ?? ""), (el) => el.child(div().pt(4).text_size(13).text_color(c.text).child(`You: ${answer ?? "answered"}`)))
+      : null;
+    const check = (size, tint) => div().flex_none().size(size).rounded(size / 2).bg(tint).flex().items_center().justify_center()
+      .child(svg("mods/claude-chat/icons/check.svg").size(size * 0.6).text_color(MESSAGE_TEXT));
+    if (done.kind === DoneKind.Line && !checkRow) {
+      return h_flex().max_w(this.bubbleWidth()).flex_wrap().gap(6).items_center().px(12).py(8).rounded(18).bg(c.theirs)
+        .child(check(18, c.green))
+        .child(div().text_size(13.5).text_color(c.text).child(markdown("t", done.title)))
+        .children(chips);
+    }
+    const tint = done.kind === DoneKind.Fix ? c.blue : c.green;
+    const head = h_flex().gap(10).items_start().px(14).pt(12).pb(8)
+      .child(check(24, tint))
+      .child(v_flex().min_w(0).flex_1()
+        .child(div().text_size(15).font_semibold().text_color(c.text).child(markdown("t", done.title)))
+        .when(Boolean(done.subtitle), (el) => el.child(div().text_size(12.5).text_color(c.meta).child(markdown("s", done.subtitle)))));
+    const label = (text, color) => div().flex_none().w(46).pt(2).text_size(10.5).font_semibold().text_color(color).child(text.toUpperCase());
+    const flowRow = (key, text, color) => h_flex().gap(8).items_start().child(label(key, color))
+      .child(div().flex_1().min_w(0).text_size(13.5).text_color(c.text).child(markdown(key, text)));
+    const flow = [["Was", done.was, c.meta], ["Why", done.why, c.meta], ["Now", done.now, c.green]].filter(([, text]) => Boolean(text));
+    const askRow = (ask, index) => h_flex().gap(9).items_start().px(14).py(9)
+      .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
+      .child(check(18, c.green))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().pl(7).border_l_2().border_color(c.faint).text_size(12).text_color(c.meta).child(ask.quote))
+        .child(div().text_size(13.5).text_color(c.text).child(markdown(`a${index}`, ask.answer || "Done"))));
+    return v_flex().w(Math.min(this.bubbleWidth(), FINDINGS_CARD_WIDTH)).rounded(20).overflow_hidden().bg(c.theirs)
+      .child(head)
+      .when(Boolean(done.try), (el) => el.child(h_flex().mx(12).mb(8).gap(8).items_start().px(11).py(7).rounded(12).bg(`${c.blue}1A`)
+        .child(div().flex_none().pt(1).text_size(10.5).font_semibold().text_color(c.blue).child("TRY"))
+        .child(div().flex_1().min_w(0).text_size(13).text_color(c.text).child(markdown("try", done.try)))))
+      .when(flow.length > 0, (el) => el.child(v_flex().gap(6).px(14).pb(10).children(flow.map(([key, text, color]) => flowRow(key, text, color)))))
+      .when(done.bullets.length > 0, (el) => el.child(div().px(14).pb(8).text_size(13.5).text_color(c.text)
+        .child(markdown("b", done.bullets.map((b) => `- ${b}`).join("\n")))))
+      .when(done.asks.length > 0, (el) => el.child(v_flex().mx(6).mb(6).rounded(14).overflow_hidden().bg(c.field).children(done.asks.map(askRow))))
+      .when(done.notes.length > 0, (el) => el.child(div().px(14).pb(8).text_size(13).text_color(c.text).child(markdown("n", done.notes.join("\n\n")))))
+      .when(Boolean(checkRow), (el) => el.child(checkRow))
+      .when(chips.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).px(12).py(8).border_t_1().border_color(c.hairline).bg(c.header).children(chips)));
+  }
+
   statusCard(c, item, title, body) {
     const { intro, sections } = parseStatus(body);
     const tones = { "Where we are": c.blue, "What's next": c.teal, "Waiting on you": c.amber };
@@ -2991,13 +3056,19 @@ export default class ClaudeChat extends View {
     if (this.answers?.count === items.length) return this.answers;
     const answerOf = new Map();
     const answering = new Set();
+    const settled = new Set();
     const open = [];
+    let sinceLastMessage = [];
     for (const item of items) {
       if (item.kind === ItemKind.Bubble && splitMarkers(item.text).isQuestion) {
-        open.push({ item, snippet: snippetOf(item.text), options: splitMarkers(item.text).options });
+        const question = { item, snippet: snippetOf(item.text), options: splitMarkers(item.text).options };
+        open.push(question);
+        sinceLastMessage.push(question);
         continue;
       }
       if (item.kind !== ItemKind.User) continue;
+      const asked = sinceLastMessage;
+      sinceLastMessage = [];
       if (parsePluginMessage(item.text)) {
         open.push({ item, snippet: snippetOf(item.text), options: PLUGIN_OPTIONS });
         continue;
@@ -3005,11 +3076,13 @@ export default class ClaudeChat extends View {
       const { quote, body } = splitReply(item.text);
       const question = [...open].reverse().find((q) => !answerOf.has(q.item.id)
         && (sameSnippet(quote, q.snippet) || (!quote && q.options.includes(body.trim()))));
+      // A plain message right after a turn's questions is the answer to them, even without replying to one.
+      if (!question && !quote) asked.filter((q) => !answerOf.has(q.item.id)).forEach((q) => settled.add(q.item.id));
       if (!question) continue;
       answerOf.set(question.item.id, item);
       answering.add(item.id);
     }
-    this.answers = { count: items.length, answerOf, answering };
+    this.answers = { count: items.length, answerOf, answering, settled };
     return this.answers;
   }
 
@@ -3030,7 +3103,8 @@ export default class ClaudeChat extends View {
     const snippet = snippetOf(item.text);
     const options = item.kind === ItemKind.User ? PLUGIN_OPTIONS : splitMarkers(item.text).options;
     const answer = this.answerIndex().answerOf.get(item.id) ?? null;
-    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id) || this.isCardSuperseded(item);
+    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id) || this.isCardSuperseded(item)
+      || this.answerIndex().settled.has(item.id);
     return { isAnswered: Boolean(answer) || isDismissed, answer, snippet, options };
   }
 
