@@ -42,14 +42,14 @@ function addEntry(transcript, entry) {
   if ((entry.isSidechain && !transcript.isSidechainKept) || entry.isMeta || entry.isCompactSummary) return;
   if (entry.type === "system" && entry.subtype === "turn_duration") transcript.isTurnOver = true;
   if (entry.type === "user" || entry.type === "assistant" || entry.type === "queue-operation") transcript.isTurnOver = false;
-  if (entry.type === "queue-operation" && typeof entry.content === "string" && addAgentMessage(transcript, entry.content, entry)) return;
+  if (entry.type === "queue-operation" && typeof entry.content === "string" && (addAgentMessage(transcript, entry.content, entry) || addCrossSessionMessage(transcript, entry.content, entry))) return;
   // Claude Code has it, and reads it at its next step.
   if (entry.type === "queue-operation" && entry.operation === "enqueue" && typeof entry.content === "string") {
     transcript.enqueued.push({ id: `enqueued-${entry.timestamp}-${transcript.enqueued.length}`, text: entry.content });
   }
   if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
     const prompt = String(entry.attachment.prompt ?? "");
-    if (addAgentMessage(transcript, prompt, entry) || addSessionMessage(transcript, prompt, entry)) return;
+    if (addAgentMessage(transcript, prompt, entry) || addCrossSessionMessage(transcript, prompt, entry) || addSessionMessage(transcript, prompt, entry)) return;
     const shown = userText(prompt);
     if (shown && !shown.isNote) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: shown.text, at: entry.timestamp });
     return;
@@ -69,7 +69,7 @@ function addUser(transcript, entry) {
     if (block.type === "tool_result") attachResult(transcript, block, entry);
   }
   const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
-  if (addAgentMessage(transcript, text, entry) || addSessionMessage(transcript, text, entry)) return;
+  if (addAgentMessage(transcript, text, entry) || addCrossSessionMessage(transcript, text, entry) || addSessionMessage(transcript, text, entry)) return;
   if (text.includes("<task-notification>")) settleHelper(transcript, text, entry);
   const hasImage = blocks.some((b) => b.type === "image");
   const shown = userText(text);
@@ -100,6 +100,24 @@ function addAgentMessage(transcript, raw, entry) {
   if (transcript.seenAgentMessages.has(key)) return true;
   transcript.seenAgentMessages.add(key);
   transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `agent-${entry.timestamp}-${agentId}`, agentId, text, at: entry.timestamp });
+  return true;
+}
+
+// Another Claude Code session writing to this one (SendMessage between sessions): shown as that session's bubble, named as it calls itself.
+const CROSS_SESSION_MESSAGE = /<cross-session-message\b[^>]*?\bfrom-name="([^"]+)"[^>]*>\n?([\s\S]*?)<\/cross-session-message>/;
+
+function addCrossSessionMessage(transcript, raw, entry) {
+  const text = raw.replace(/^\[SYSTEM NOTIFICATION[^\n]*\n/, "").trim();
+  if (!text.startsWith("<cross-session-message") && !text.includes("\n<cross-session-message")) return false;
+  const match = text.match(CROSS_SESSION_MESSAGE);
+  if (!match) return false;
+  const [, from, inner] = match;
+  const body = inner.trim();
+  transcript.seenAgentMessages ??= new Set();
+  const key = `${from}:${body}`;
+  if (transcript.seenAgentMessages.has(key)) return true;
+  transcript.seenAgentMessages.add(key);
+  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `session-${entry.timestamp}-${from}`, agentId: from, text: body, at: entry.timestamp });
   return true;
 }
 
