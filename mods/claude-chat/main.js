@@ -437,7 +437,7 @@ export default class ClaudeChat extends View {
     cx.timer.every(machineOf(this.terminal) ? REMOTE_MARKS_POLL_MS : MARKS_POLL_MS, () => this.syncMarks());
     cx.timer.every(HELD_CHECK_MS, (cx) => { if (!this.isQuiet()) { this.releaseHeld(cx); this.watchDialog(cx); } if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
     this.draft.focus();
-    this.bringEarlyTyping(cx);
+    this.bringEarlyTyping();
   }
 
   isOnScreen() {
@@ -1104,7 +1104,7 @@ export default class ClaudeChat extends View {
 
   // What you type before a new session's chat is up lands in the terminal under it. Once the chat has the keyboard, and
   // Claude Code has drawn its box, that text moves in front of whatever you've typed here since.
-  async bringEarlyTyping(cx, startedAt = Date.now(), emptyLooks = 0) {
+  async bringEarlyTyping(startedAt = Date.now(), emptyLooks = 0) {
     if (Date.now() - startedAt > EARLY_TYPING_LIMIT_MS || emptyLooks >= EARLY_TYPING_EMPTY_LOOKS || this.openSheetId(this.terminal)) return;
     let isEmpty = false;
     const openedAt = shared(AUTO_OPENED_KEY)?.[this.terminal] ?? 0;
@@ -1114,15 +1114,15 @@ export default class ClaudeChat extends View {
         const box = this.wasPaneFocused && this.agent()?.status !== "blocked" ? readBox(await this.readScreen()) : null;
         isEmpty = Boolean(box) && (!box.text || isHint(box.text));
         // In line with the sends, so neither types into the other's text.
-        if (box && !isEmpty) await (this.sendLine = this.sendLine.then(() => this.takeEarlyTyping(cx)).catch((error) => console.log(`claude-chat: couldn't bring over early typing: ${error}`)));
+        if (box && !isEmpty) await (this.sendLine = this.sendLine.then(() => this.takeEarlyTyping()).catch((error) => console.log(`claude-chat: couldn't bring over early typing: ${error}`)));
       } catch (error) {
         console.log(`claude-chat: couldn't look for early typing: ${error}`);
       }
     }
-    cx.timer.after(EARLY_TYPING_LOOK_MS, (cx) => this.bringEarlyTyping(cx, startedAt, isEmpty ? emptyLooks + 1 : 0));
+    this.lastingCx.timer.after(EARLY_TYPING_LOOK_MS, () => this.bringEarlyTyping(startedAt, isEmpty ? emptyLooks + 1 : 0));
   }
 
-  async takeEarlyTyping(cx) {
+  async takeEarlyTyping() {
     const before = readBox(await this.readScreen());
     if (!before?.text || isHint(before.text) || isPastedChip(before.text)) return;
     // The screen doesn't show a space at the end, so "how " would join the rest as "howdo". A letter after it does.
@@ -1137,7 +1137,7 @@ export default class ClaudeChat extends View {
     this.hasDraft = value.trim().length > 0;
     this.saveDraft();
     this.logSend("brought over what was typed before the chat opened", text);
-    cx.notify();
+    this.lastingCx.notify();
   }
 
   draftKey() {
