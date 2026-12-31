@@ -4,7 +4,8 @@
 #   2. Copies the Messages themes.
 #   3. Installs jq, plus ffmpeg and whisper.cpp for voice input, with Homebrew.
 #   4. Adds the chat's ⌘F to Herdr's keys.json.
-#   5. Adds the hooks and status line to ~/.claude/settings.json (backed up first).
+#   5. Copies the Claude Code mods in claude-mods/ into ~/.claude/skills, where every new session loads them.
+#   6. Adds the hooks and status line to ~/.claude/settings.json (backed up first).
 set -eu
 REPO=$(cd "$(dirname "$0")" && pwd)
 HERDR="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
@@ -41,6 +42,16 @@ if [ -f "$KEYS" ] && ! grep -q '"claude-chat.find"' "$KEYS"; then
   printf '%s\n' "$NEW_KEYS" > "$KEYS"
   echo "Added ⌘F for the chat to $KEYS."
 fi
+
+# The artifact-viewer mod finds a session's artifacts and takes their pictures; the chat's Artifacts window reads what it writes.
+CLAUDE_MODS="$HOME/.claude/skills"
+mkdir -p "$CLAUDE_MODS"
+for mod in "$REPO"/claude-mods/*/; do
+  name=$(basename "$mod")
+  mkdir -p "$CLAUDE_MODS/$name"
+  rsync -a --delete --exclude .claude-plugin/types "$mod" "$CLAUDE_MODS/$name/"
+done
+echo "Copied the Claude Code mods to $CLAUDE_MODS (new sessions load them)."
 
 mkdir -p "$(dirname "$SETTINGS")"
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"

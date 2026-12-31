@@ -1,0 +1,6 @@
+{
+  "name": "artifact-viewer",
+  "version": "0.1.0",
+  "description": "Artifacts pane: shows HTML, SVG and Markdown artifacts inside Claude, with the browser one click away",
+  "types": "./types/index.d.ts"
+}

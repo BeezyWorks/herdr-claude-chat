@@ -32,6 +32,7 @@ The first time you use the mic, macOS asks to let Herdr use the microphone. The 
 ## What install.sh changes
 
 - It copies `mods/*` into `~/.config/herdr-app/mods` and copies `themes/*` into `~/.config/herdr-app/themes`.
+- It copies `claude-mods/*` into `~/.claude/skills`, where new Claude sessions load them. `artifact-viewer` finds the HTML, SVG and Markdown files Claude hands you and takes their pictures, for the chat's Artifacts window. HTML pictures need Chrome or a Playwright Chromium.
 - It adds ⌘F for the chat to `~/.config/herdr-app/keys.json`, unless you've already bound it there.
 - It adds four hooks to `~/.claude/settings.json`, which it backs up first:
   - `label-transcript.sh` tells the panel where the transcript is, and while the chat is open it asks Claude to write in chat style.
@@ -39,7 +40,7 @@ The first time you use the mic, macOS asks to let Herdr use the microphone. The 
   - `answer-from-chat.sh` (PermissionRequest) lets the chat answer permission prompts and Claude's questions. While a chat is open, it hands the prompt to the chat and waits for your answer there. The terminal's own prompt stays up meanwhile, and whichever you answer first wins. With no chat open it does nothing.
   - `usage-capture.sh` is the status line. It saves the usage numbers for the rings. If you already have a status line, it's left alone.
 
-To remove everything, delete those hook entries and the `claude-chat*` folders in `~/.config/herdr-app/mods`.
+To remove everything, delete those hook entries the `claude-chat*` folders in `~/.config/herdr-app/mods`, and `~/.claude/skills/artifact-viewer`.
 
 ## Sessions on other machines
 

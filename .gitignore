@@ -2,3 +2,5 @@
 gpui-kit.d.ts
 gpui-base.d.ts
 herdr.d.ts
+# Claude Code writes its own types here when it loads the mod
+/claude-mods/*/.claude-plugin/types/
