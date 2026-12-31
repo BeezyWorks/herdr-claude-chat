@@ -23,7 +23,7 @@ test("pins made on both Macs at once, over a bad link, end up the same on both",
   windows[1].trouble = (call) => (call.on && dice.chance(0.3) ? dice.pick([{ fail: "down" }, { delay: 4000 }, { timeout: true }]) : null);
   for (let i = 0; i < 30; i += 1) {
     const window = dice.pick(windows);
-    window.panel.togglePin(dice.pick(window.panel.transcript.items).id, window.cx);
+    window.act((cx) => window.panel.togglePin(dice.pick(window.panel.transcript.items).id, cx));
     await fleet.pass(dice.below(8000));
   }
   windows[1].trouble = () => null;

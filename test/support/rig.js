@@ -294,6 +294,17 @@ const context = (window, generation) => {
   return cx;
 };
 
+// What a click or a key press hands its handler: good only until the handler returns, as in Herdr. Work that goes on
+// after that has to use the context it is given by init, spawn or a timer.
+const contextForOneCall = (lasting) => {
+  const state = { isOver: false };
+  const check = (target, name) => {
+    if (state.isOver) throw new TypeError("cx is no longer valid: it was captured during an earlier call and used later");
+    return typeof target[name] === "object" ? new Proxy(target[name], { get: check }) : target[name];
+  };
+  return { cx: new Proxy(lasting, { get: check }), end: () => { state.isOver = true; } };
+};
+
 // One Mac's Herdr window with a chat open on a session, which may be on another Mac.
 export class Window {
   constructor(fleet, session, { mac = session.mac.name, mod = "claude-chat/main.js", isShown = true } = {}) {
@@ -328,6 +339,12 @@ export class Window {
   }
 
   quit() { this.generation = -1; }
+
+  // Runs what a person set off, with the short-lived context such a call gets.
+  act(handle) {
+    const { cx, end } = contextForOneCall(this.cx);
+    try { return handle(cx); } finally { end(); }
+  }
 
   terminalOf(session) {
     const address = session.mac === this.mac ? session.id : `${session.mac.name}/${session.id}`;
@@ -442,18 +459,18 @@ export class Window {
   async click(id) {
     const target = this.find(id);
     if (!target?.handlers.on_click) throw new Error(`nothing to click called ${id}`);
-    target.handlers.on_click({}, this.cx);
+    this.act((cx) => target.handlers.on_click({}, cx));
     await this.fleet.settle();
   }
 
   type(text) {
     this.panel.draft.text += text;
-    this.panel.draft.emit("change", this.cx);
+    this.act((cx) => this.panel.draft.emit("change", cx));
   }
 
   async say(text) {
     this.type(text);
-    this.panel.draft.emit("submit", this.cx);
+    this.act((cx) => this.panel.draft.emit("submit", cx));
     await this.fleet.settle();
   }
 

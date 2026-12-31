@@ -56,7 +56,7 @@ test("a message Claude Code recorded with something stuck on the front still cou
 
 test("a picture sent from the chat is delivered, though Claude Code records it as [Image #1]", () => withFleet(async (fleet) => {
   const { session, window } = await opened(fleet);
-  window.panel.draft.emit("paste_other", window.cx);
+  window.act((cx) => window.panel.draft.emit("paste_other", cx));
   await fleet.pass(1000);
   assert.match(window.box(), /paste-\d+\.png/);
   await window.say("what's wrong here?");
@@ -119,6 +119,12 @@ test("when a send can't go through, what you're typing meanwhile is kept too", (
   await fleet.pass(5000);
   assert.equal(window.box(), "first thought\nsecond thought, half typ");
   assert.deepEqual(session.heard, []);
+  await fleet.pass(MINUTE);
+  assert.match(window.text(), /Couldn't send/);
+  window.trouble = () => null;
+  window.panel.draft.emit("submit", window.cx);
+  await fleet.pass(10000);
+  assert.doesNotMatch(window.text(), /Couldn't send/);
 }));
 
 test("a message sent mid-turn waits quietly through a very long turn", () => withFleet(async (fleet) => {

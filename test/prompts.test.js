@@ -73,7 +73,7 @@ test("a reason typed for saying no comes back to the box if it couldn't be sent"
   await fleet.pass(100);
   assert.equal(window.box(), "use trash instead");
   assert.ok(window.find("chat-perm-deny"));
-  window.panel.draft.emit("submit", window.cx);
+  window.act((cx) => window.panel.draft.emit("submit", cx));
   await waitFor(fleet, () => hook.isOver, "the hook");
   assert.deepEqual(decision(hook), { behavior: "deny", message: "use trash instead" });
 }));
@@ -102,4 +102,29 @@ test("a prompt answered in the terminal leaves the chat", () => withFleet(async 
   session.key("enter");
   await fleet.pass(3000);
   assert.equal(window.find("chat-opt-1"), null);
+}));
+
+test("a waiting command can be edited or deleted, and a chat renamed, by clicking", () => withFleet(async (fleet) => {
+  const { session, window } = await opened(fleet, { turnMs: 60000 });
+  await window.say("start");
+  await fleet.pass(3000);
+  await window.say("/one");
+  await window.say("/two");
+  await fleet.pass(1000);
+  const [one, two] = window.panel.held;
+  await window.click(`edit-${one.id}`);
+  await fleet.pass(500);
+  await window.click(`del-${two.id}`);
+  await fleet.pass(500);
+  assert.equal(window.box(), "/one");
+  assert.equal(window.panel.error, null);
+  await window.click("chat-title");
+  await fleet.pass(100);
+  window.panel.titleInput.set_value("My chat");
+  window.trouble = (call) => (call.args[2] === "rename" ? { fail: "link down" } : null);
+  window.act((cx) => window.panel.titleInput.emit("submit", cx));
+  await fleet.pass(1000);
+  assert.match(window.panel.error, /Couldn't rename/);
+  await fleet.pass(2 * 60000);
+  assert.deepEqual(session.heard, ["start"]);
 }));

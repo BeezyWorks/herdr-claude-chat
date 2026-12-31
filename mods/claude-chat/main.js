@@ -315,6 +315,9 @@ const searchableText = (item) => {
 // Square on top so it hangs from the header; the bar mod rounds the bottom.
 export default class ClaudeChat extends View {
   init(_props, cx) {
+    // A click's or a key's cx dies when its handler returns; this one lasts until the panel is reloaded, so work that
+    // goes on afterwards uses it.
+    this.lastingCx = cx;
     this.terminal = localAddress(props()?.terminal);
     if (props()?.host && !checking()) {
       addressOnHost(props().terminal, props().host).then((address) => {
@@ -521,7 +524,7 @@ export default class ClaudeChat extends View {
     this.syncPaneName();
     exec("/bin/sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "rename", line, this.path], { on: machineOf(this.terminal) || null, timeout: 15000 })
       .then((result) => { if (result.code !== 0) throw new Error(result.stderr.trim() || `exit ${result.code}`); })
-      .catch((error) => { this.error = `Couldn't rename the chat: ${error.message ?? error}`; cx.notify(); });
+      .catch((error) => { this.error = `Couldn't rename the chat: ${error.message ?? error}`; this.lastingCx.notify(); });
   }
 
   syncPaneName() {
@@ -920,6 +923,7 @@ export default class ClaudeChat extends View {
     const path = this.transcriptPath();
     if (!path) {
       this.error = "Waiting for this Claude session to start. Send it a message to begin.";
+      this.readError = this.error;
       cx.notify();
       return;
     }
@@ -952,7 +956,7 @@ export default class ClaudeChat extends View {
         this.syncPaneName();
         this.updateShelf(cx);
         this.publishHelpers();
-        this.error = null;
+        this.clearReadError();
         this.stickToBottom();
       } catch (error) {
         if (this.load !== load) return;
@@ -960,7 +964,8 @@ export default class ClaudeChat extends View {
         if (isFirstLoad) Object.assign(this, { bytesRead: 0, isSkippingPartialLine: false });
         // A new session writes its transcript only once it gets its first message.
         if (/No such file/.test(String(error))) this.readAt = load.startedAt;
-        this.error = /No such file/.test(String(error)) ? null : `Couldn't read the transcript: ${error}`;
+        if (/No such file/.test(String(error))) this.clearReadError();
+        else this.error = this.readError = `Couldn't read the transcript: ${error}`;
       } finally {
         if (this.load === load) this.isLoading = false;
         cx.notify();
@@ -970,6 +975,12 @@ export default class ClaudeChat extends View {
         this.refresh(cx);
       }
     });
+  }
+
+  // Other errors, like a message that couldn't be sent, stay until you send again.
+  clearReadError() {
+    if (this.error === this.readError) this.error = null;
+    this.readError = null;
   }
 
   // Only while you're at the bottom: messages you scrolled up to read, or asked for, stay.
@@ -1062,7 +1073,7 @@ export default class ClaudeChat extends View {
   runCommand(text, cx) {
     this.setUsageOpen(false, cx);
     if (this.agent()?.status === "working") {
-      this.hold(text, cx);
+      this.hold(text);
       return;
     }
     this.sendText(text, cx);
@@ -1432,7 +1443,7 @@ export default class ClaudeChat extends View {
     }
     this.clearDraft();
     this.suggestions = [];
-    this.hold(text, cx);
+    this.hold(text);
   }
 
   // Herdr's status says when a question waits; a chat opened on a bare terminal has no status, so a question
@@ -1528,7 +1539,7 @@ export default class ClaudeChat extends View {
   }
 
   sendOrHold(text, cx) {
-    if (this.shouldHold(text)) this.hold(text, cx);
+    if (this.shouldHold(text)) this.hold(text);
     else this.sendText(text, cx);
   }
 
@@ -1541,7 +1552,8 @@ export default class ClaudeChat extends View {
     return null;
   }
 
-  hold(text, cx) {
+  hold(text) {
+    const cx = this.lastingCx;
     const entry = newQueueEntry(text);
     this.held = [...this.held, entry];
     this.scrollToEnd();
@@ -1607,11 +1619,13 @@ export default class ClaudeChat extends View {
     return this.queueCall(cx, QueueOp.Take, id).then((result) => result?.taken ?? null);
   }
 
-  sendHeldNow(id, cx) {
+  sendHeldNow(id) {
+    const cx = this.lastingCx;
     this.takeHeld(id, cx).then((message) => { if (message) this.sendText(message.text, cx); });
   }
 
-  editHeld(id, cx) {
+  editHeld(id) {
+    const cx = this.lastingCx;
     this.takeHeld(id, cx).then((message) => {
       if (!message) return;
       this.putBack(message.text);
@@ -1620,7 +1634,8 @@ export default class ClaudeChat extends View {
     });
   }
 
-  deleteHeld(id, cx) {
+  deleteHeld(id) {
+    const cx = this.lastingCx;
     this.held = this.held.filter((h) => h.id !== id);
     cx.notify();
     this.takeHeld(id, cx);
@@ -1665,6 +1680,7 @@ export default class ClaudeChat extends View {
       this.setUsageOpen(true, cx);
       return;
     }
+    this.error = null;
     this.sentCount = (this.sentCount ?? 0) + 1;
     const known = [...this.transcript.items.filter((i) => i.kind === ItemKind.User).slice(-RECENT_MESSAGES), ...this.transcript.enqueued]
       .filter((i) => isSameMessage(i.text, text)).map((i) => i.id);
@@ -1673,7 +1689,7 @@ export default class ClaudeChat extends View {
     this.savePending();
     this.scrollToEnd();
     cx.notify();
-    this.trySending(message, cx, 0);
+    this.trySending(message, this.lastingCx, 0);
   }
 
   // One at a time, so two messages can't be pasted into each other. One that never comes back stops holding up the rest.
@@ -2465,9 +2481,9 @@ export default class ClaudeChat extends View {
         .child(this.link(c, `now-${item.id}`, "Interrupt and send now", (cx) => this.interrupt(cx)))))
       .when(Boolean(item.isHeld), (el) => el.child(h_flex().pt(4).pr(2).gap(2).text_size(11.5).items_center()
         .child(div().pr(4).text_color(c.meta).child("Waiting until done ·"))
-        .child(this.link(c, `now-${item.id}`, "Send now", (cx) => this.sendHeldNow(item.id, cx)))
-        .child(this.link(c, `edit-${item.id}`, "Edit", (cx) => this.editHeld(item.id, cx)))
-        .child(this.link(c, `del-${item.id}`, "Delete", (cx) => this.deleteHeld(item.id, cx), c.red))))
+        .child(this.link(c, `now-${item.id}`, "Send now", () => this.sendHeldNow(item.id)))
+        .child(this.link(c, `edit-${item.id}`, "Edit", () => this.editHeld(item.id)))
+        .child(this.link(c, `del-${item.id}`, "Delete", () => this.deleteHeld(item.id), c.red))))
       .when(Boolean(item.isFailed), (el) => el.child(h_flex().id(`retry-${item.id}`).pt(3).pr(4).gap(4).text_size(11).cursor_pointer()
         .on_click((_e, cx) => this.retry(item.id, cx))
         .child(div().text_color(c.red).child("Not delivered."))

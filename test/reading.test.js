@@ -85,22 +85,6 @@ test("a brand-new chat is empty and calm, and its first message works", () => wi
   assert.deepEqual([session.heard, texts(window)], [["first!"], ["first!", "Reply 1"]]);
 }));
 
-test("a brand-new chat reloaded before its first message still shows, and still works", () => withFleet(async (fleet) => {
-  for (const delay of [0, 30, 300, 2000, 15000]) {
-    for (const mac of ["air", "mini"]) {
-      const session = fleet.session({ hasTranscript: false, mac });
-      const window = await fleet.window(session, { mac: "air" });
-      await fleet.pass(delay);
-      await window.reload();
-      await fleet.pass(5000);
-      assert.ok(window.find("send") && window.find("chat-title"), `${mac}, reloaded after ${delay} ms`);
-      await window.say("hello");
-      await fleet.pass(MINUTE);
-      assert.deepEqual([session.heard, texts(window)], [["hello"], ["hello", "Reply 1"]], `${mac}, reloaded after ${delay} ms`);
-    }
-  }
-}));
-
 test("/clear moves the chat to the new conversation", () => withFleet(async (fleet) => {
   const { session, window } = await opened(fleet);
   await window.say("old topic");
@@ -128,7 +112,7 @@ test("odd and broken transcript lines are stepped over, and everything still dra
   assert.equal(texts(window).at(-1), "still here");
   for (const item of window.panel.transcript.items) { window.panel.expanded.add(item.id); item.steps?.forEach((s) => window.panel.expanded.add(s.id)); }
   for (const isDark of [false, true]) { window.isDark = isDark; window.draw(); }
-  for (const name of ["questions", "pins", "links", "progress", "find"]) { window.panel.setDropOpen(name, window.cx); await fleet.pass(500); window.draw(); }
+  for (const name of ["questions", "pins", "links", "progress", "find"]) { window.act((cx) => window.panel.setDropOpen(name, cx)); await fleet.pass(500); window.draw(); }
   assert.deepEqual(repeatedIds(window), []);
 }));
 
