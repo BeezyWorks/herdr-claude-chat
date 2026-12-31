@@ -34,6 +34,7 @@ const AUTO_OPENED_KEY = "claude-chat.auto-opened";
 const EARLY_TYPING_LIMIT_MS = 15000;
 const EARLY_TYPING_LOOK_MS = 250;
 const EARLY_TYPING_EMPTY_LOOKS = 6;
+const KEY_SHOWS_LIMIT_MS = 1000;
 const TRANSCRIPT_LABEL = "claude.transcript";
 const MODEL_LABEL = "claude.model";
 // Crab colors per model.
@@ -1153,7 +1154,7 @@ export default class ClaudeChat extends View {
     if (!before?.text || isHint(before.text) || isPastedChip(before.text)) return;
     // The screen doesn't show a space at the end, so "how " would join the rest as "howdo". A letter after it does.
     await hc(["keys", this.terminal, "x"]);
-    const marked = readBox(await this.readScreen()) ?? before;
+    const marked = (await this.readChangedBox(before.text)) ?? before;
     const taken = await this.emptyBox(marked);
     const text = marked.text !== before.text && taken.endsWith("x") ? taken.slice(0, -1) : taken;
     if (!text) return;
@@ -1339,8 +1340,19 @@ export default class ClaudeChat extends View {
     this.sendText(message.text, cx);
   }
 
+  // Without --lines: asking for history too takes hc 2.5 seconds after every change on the screen.
   async readScreen() {
-    return (await hc(["read", this.terminal, "--lines", "12"])).stdout ?? "";
+    return (await hc(["read", this.terminal])).stdout ?? "";
+  }
+
+  // The box once a key just pressed shows in it, or as it still is when nothing changes.
+  async readChangedBox(before) {
+    const until = Date.now() + KEY_SHOWS_LIMIT_MS;
+    for (;;) {
+      const box = readBox(await this.readScreen());
+      if ((box && box.text !== before) || Date.now() >= until) return box;
+      await exec("sleep", ["0.05"]);
+    }
   }
 
   // The message box in the terminal, or null when something else is open there that a message must not go into.
@@ -1359,7 +1371,7 @@ export default class ClaudeChat extends View {
   async emptyBox(box) {
     if (!box.text || isHint(box.text)) return "";
     await hc(["keys", this.terminal, ...Array(box.rows * 2 + 2).fill("ctrl+u")]);
-    const after = readBox(await this.readScreen());
+    const after = await this.readChangedBox(box.text);
     return after?.text === box.text ? "" : box.text;
   }
 

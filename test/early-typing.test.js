@@ -66,3 +66,16 @@ test("a message sent at once isn't mixed with early typing, and neither is lost"
   assert.deepEqual(session.heard, ["run the tests"]);
   assert.equal(window.box(), "remember the milk");
 }));
+
+test("early typing is in the box within a second, though the terminal redraws late and reading its history is slow", () => withFleet(async (fleet) => {
+  const { session, window } = await newChat(fleet, { early: "this is a te" });
+  const { key, view } = session;
+  let stale = null;
+  session.key = (name) => { const drawn = view.call(session); if (!stale) { stale = drawn; fleet.after(200, () => { stale = null; }); } key(name); };
+  session.view = () => stale ?? view.call(session);
+  window.trouble = (call) => (call.command === "read" && call.args.includes("--lines") ? { delay: 2500 } : null);
+  window.type("st ");
+  await fleet.pass(1000);
+  assert.equal(window.box(), "this is a test ");
+  assert.equal(session.box, "");
+}));
