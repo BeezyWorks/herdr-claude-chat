@@ -14,6 +14,7 @@ import { readDialog, keysToChoose } from "./prompt.js";
 import { parseRequest, isAsk, emptyAnswer, isAnswered, pick, askOutput, allowOutput, denyOutput, describeRequest, suggestionLabel } from "./ask.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
+import { pocketUrl, pocketHistory, pocketHistorySize, pocketSend } from "./pocket.js";
 import { parseDone, DoneKind, YOUR_CHECK } from "./done.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
 import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
@@ -412,7 +413,7 @@ export default class ClaudeChat extends View {
     this.resumeSending(cx);
     this.refresh(cx);
     cx.timer.every(REFRESH_FALLBACK_MS, (cx) => {
-      if (this.isQuiet() && Date.now() - (this.lastQuietRefresh ?? 0) < QUIET_REFRESH_MS) return;
+      if (this.isQuiet() && !this.hasPocket && Date.now() - (this.lastQuietRefresh ?? 0) < QUIET_REFRESH_MS) return;
       this.lastQuietRefresh = Date.now();
       this.refresh(cx);
       this.refreshUsage(cx);
@@ -449,6 +450,18 @@ export default class ClaudeChat extends View {
 
   // Every look at a session on another Mac is a command over one shared connection, and with many chats open they
   // pile up until each one times out. A chat that isn't on screen looks rarely, and catches up when it's shown.
+  async pocketBase() {
+    const base = await pocketUrl(machineOf(this.terminal) || null).catch((error) => this.pocketFailed(error));
+    this.hasPocket = Boolean(base);
+    return base ?? null;
+  }
+
+  // The pocket server is a faster road, not the only one: a failed read falls back to Herdr's link.
+  pocketFailed(error) {
+    console.log(`claude-chat: ${error.message ?? error}`);
+    return undefined;
+  }
+
   isQuiet() {
     return Boolean(machineOf(this.terminal)) && !this.isOnScreen();
   }
@@ -893,9 +906,18 @@ export default class ClaudeChat extends View {
   }
 
   async startAtTail(path) {
+    const base = await this.pocketBase();
+    if (base) {
+      const size = await pocketHistorySize(base, this.bareTerminal()).catch((error) => this.pocketFailed(error));
+      if (size !== undefined) return this.skipToTail(size);
+    }
     const result = await exec("perl", ["-e", SIZE_SCRIPT, path], { on: machineOf(this.terminal), timeout: REMOTE_CHUNK_TIMEOUT_MS });
     const size = Number(result.stdout);
-    if (result.code !== 0 || !(size > REMOTE_TAIL_BYTES)) return;
+    if (result.code === 0) this.skipToTail(size);
+  }
+
+  skipToTail(size) {
+    if (!(size > REMOTE_TAIL_BYTES)) return;
     this.bytesRead = size - REMOTE_TAIL_BYTES;
     this.tailStart = this.bytesRead;
     this.isSkippingPartialLine = true;
@@ -904,7 +926,9 @@ export default class ClaudeChat extends View {
   async readChunk(machine, path, isSkippingPartial) {
     const size = machine ? REMOTE_CHUNK_BYTES : CHUNK_BYTES;
     const scriptArgs = [CHUNK_SCRIPT, path, String(this.bytesRead), String(size), isSkippingPartial ? "skip" : ""];
-    const output = machine ? await readCompressed(machine, scriptArgs) : await readPlain(scriptArgs);
+    const base = machine ? await this.pocketBase() : null;
+    const fromPocket = base ? await pocketHistory(base, this.bareTerminal(), { from: this.bytesRead, length: size, isSkippingPartial }).catch((error) => this.pocketFailed(error)) : undefined;
+    const output = fromPocket ?? (machine ? await readCompressed(machine, scriptArgs) : await readPlain(scriptArgs));
     const newline = output.indexOf("\n");
     return { bytes: Number(output.slice(0, newline)), text: output.slice(newline + 1) };
   }
@@ -1709,6 +1733,14 @@ export default class ClaudeChat extends View {
   async deliver(message, cx, isRetry) {
     const { text } = message;
     message.isMidTurn = this.agent()?.status === "working";
+    const base = await this.pocketBase();
+    if (base) {
+      await pocketSend(base, this.bareTerminal(), text);
+      this.logSend(`sent through pocket${message.isMidTurn ? " mid-turn" : ""}`, text);
+      if (SCREEN_COMMANDS.test(text)) this.openClaudeTerminal();
+      this.checkDelivery(message, cx);
+      return;
+    }
     const box = await this.openBox(message.isMidTurn);
     // A send over a slow link can time out after hc pasted the text but before it pressed Enter.
     if (isRetry && box && (isWhole(box.text, text) || isPastedChip(box.text))) {
