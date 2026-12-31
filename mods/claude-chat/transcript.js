@@ -44,8 +44,9 @@ function addEntry(transcript, entry) {
   if (entry.type === "user" || entry.type === "assistant" || entry.type === "queue-operation") transcript.isTurnOver = false;
   if (entry.type === "queue-operation" && typeof entry.content === "string" && addAgentMessage(transcript, entry.content, entry)) return;
   if (entry.type === "attachment" && entry.attachment?.type === "queued_command" && entry.attachment.commandMode === "prompt") {
-    if (addAgentMessage(transcript, String(entry.attachment.prompt ?? ""), entry)) return;
-    const shown = userText(String(entry.attachment.prompt ?? ""));
+    const prompt = String(entry.attachment.prompt ?? "");
+    if (addAgentMessage(transcript, prompt, entry) || addSessionMessage(transcript, prompt, entry)) return;
+    const shown = userText(prompt);
     if (shown && !shown.isNote) transcript.items.push({ kind: ItemKind.User, id: entry.uuid, text: shown.text, at: entry.timestamp });
     return;
   }
@@ -64,7 +65,7 @@ function addUser(transcript, entry) {
     if (block.type === "tool_result") attachResult(transcript, block, entry);
   }
   const text = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
-  if (addAgentMessage(transcript, text, entry)) return;
+  if (addAgentMessage(transcript, text, entry) || addSessionMessage(transcript, text, entry)) return;
   if (text.includes("<task-notification>")) settleHelper(transcript, text, entry);
   const hasImage = blocks.some((b) => b.type === "image");
   const shown = userText(text);
@@ -81,6 +82,8 @@ function addUser(transcript, entry) {
 
 // One agent writing to this session (a helper's report): shown as that agent's own bubble, never as the user's.
 const AGENT_MESSAGE = /<agent-message from="([^"]+)">\n?([\s\S]*?)<\/agent-message>/;
+// Another session writing to this one with `hc send`, which types it into the terminal, so it is logged as if you had.
+const SESSION_MESSAGE = /^<hc from="([^"]+)"[^>]*>([\s\S]*)<\/hc>$/;
 const REPORT_INTRO = /^\[Subagent hand-back\][\s\S]*?The report follows:\n/;
 
 function addAgentMessage(transcript, raw, entry) {
@@ -93,6 +96,13 @@ function addAgentMessage(transcript, raw, entry) {
   if (transcript.seenAgentMessages.has(key)) return true;
   transcript.seenAgentMessages.add(key);
   transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `agent-${entry.timestamp}-${agentId}`, agentId, text, at: entry.timestamp });
+  return true;
+}
+
+function addSessionMessage(transcript, raw, entry) {
+  const match = unwrapTyped(raw.replace(REMINDER, "")).trim().match(SESSION_MESSAGE);
+  if (!match) return false;
+  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid, agentId: match[1], text: unwrapTyped(match[2]).trim(), at: entry.timestamp });
   return true;
 }
 
