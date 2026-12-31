@@ -27,6 +27,11 @@ import { sheetLayout, SHEET_BAR_HEIGHT, BACKGROUND_LIST_WIDTH, BackgroundKind, b
 // macOS's San Francisco, as Messages uses.
 const SYSTEM_FONT = ".SystemUIFont";
 
+// When claude-chat-auto opened each new session's chat.
+const AUTO_OPENED_KEY = "claude-chat.auto-opened";
+const EARLY_TYPING_LIMIT_MS = 15000;
+const EARLY_TYPING_LOOK_MS = 250;
+const EARLY_TYPING_EMPTY_LOOKS = 6;
 const TRANSCRIPT_LABEL = "claude.transcript";
 const MODEL_LABEL = "claude.model";
 // Crab colors per model.
@@ -429,6 +434,7 @@ export default class ClaudeChat extends View {
     cx.timer.every(machineOf(this.terminal) ? REMOTE_MARKS_POLL_MS : MARKS_POLL_MS, () => this.syncMarks());
     cx.timer.every(HELD_CHECK_MS, (cx) => { if (!this.isQuiet()) { this.releaseHeld(cx); this.watchDialog(cx); } if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
     this.draft.focus();
+    this.bringEarlyTyping(cx);
   }
 
   isOnScreen() {
@@ -1083,6 +1089,44 @@ export default class ClaudeChat extends View {
     this.draft.set_value(current.trim() ? `${text}\n${current}` : text);
     this.hasDraft = true;
     this.saveDraft();
+  }
+
+  // What you type before a new session's chat is up lands in the terminal under it. Once the chat has the keyboard, and
+  // Claude Code has drawn its box, that text moves in front of whatever you've typed here since.
+  async bringEarlyTyping(cx, startedAt = Date.now(), emptyLooks = 0) {
+    if (Date.now() - startedAt > EARLY_TYPING_LIMIT_MS || emptyLooks >= EARLY_TYPING_EMPTY_LOOKS || this.openSheetId(this.terminal)) return;
+    let isEmpty = false;
+    const openedAt = shared(AUTO_OPENED_KEY)?.[this.terminal] ?? 0;
+    if (Date.now() - openedAt < EARLY_TYPING_LIMIT_MS && this.isOnScreen()) {
+      this.focusDraftWhenPaneFocused();
+      try {
+        const box = this.wasPaneFocused && this.agent()?.status !== "blocked" ? readBox(await this.readScreen()) : null;
+        isEmpty = Boolean(box) && (!box.text || isHint(box.text));
+        // In line with the sends, so neither types into the other's text.
+        if (box && !isEmpty) await (this.sendLine = this.sendLine.then(() => this.takeEarlyTyping(cx)).catch((error) => console.log(`claude-chat: couldn't bring over early typing: ${error}`)));
+      } catch (error) {
+        console.log(`claude-chat: couldn't look for early typing: ${error}`);
+      }
+    }
+    cx.timer.after(EARLY_TYPING_LOOK_MS, (cx) => this.bringEarlyTyping(cx, startedAt, isEmpty ? emptyLooks + 1 : 0));
+  }
+
+  async takeEarlyTyping(cx) {
+    const before = readBox(await this.readScreen());
+    if (!before?.text || isHint(before.text) || isPastedChip(before.text)) return;
+    // The screen doesn't show a space at the end, so "how " would join the rest as "howdo". A letter after it does.
+    await hc(["keys", this.terminal, "x"]);
+    const marked = readBox(await this.readScreen()) ?? before;
+    const taken = await this.emptyBox(marked);
+    const text = marked.text !== before.text && taken.endsWith("x") ? taken.slice(0, -1) : taken;
+    if (!text) return;
+    const value = `${text}${this.draft.value()}`;
+    this.draft.set_value(value);
+    this.draft.set_selected_range({ start: value.length, end: value.length });
+    this.hasDraft = value.trim().length > 0;
+    this.saveDraft();
+    this.logSend("brought over what was typed before the chat opened", text);
+    cx.notify();
   }
 
   draftKey() {
