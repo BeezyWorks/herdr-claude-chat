@@ -3,7 +3,8 @@
 #   1. Copies the mods into Herdr.
 #   2. Copies the Messages themes.
 #   3. Installs jq, plus ffmpeg and whisper.cpp for voice input, with Homebrew.
-#   4. Adds the hooks and status line to ~/.claude/settings.json (backed up first).
+#   4. Adds the chat's ⌘F to Herdr's keys.json.
+#   5. Adds the hooks and status line to ~/.claude/settings.json (backed up first).
 set -eu
 REPO=$(cd "$(dirname "$0")" && pwd)
 HERDR="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
@@ -23,6 +24,9 @@ done
 cp "$REPO"/themes/*.json "$HERDR/themes/"
 echo "Copied the mods and themes into Herdr."
 
+# Herdr sees a key before the panel does, so ⌘F in a chat has to be in keys.json. One you've bound yourself is left alone.
+KEYS="$HERDR/keys.json"
+
 if command -v brew >/dev/null; then
   for formula in jq ffmpeg whisper-cpp; do
     brew list --formula "$formula" >/dev/null 2>&1 || brew install "$formula"
@@ -31,6 +35,12 @@ else
   echo "No Homebrew: install jq (needed), and ffmpeg + whisper-cpp (for voice input) yourself." >&2
 fi
 command -v jq >/dev/null || { echo "jq is needed to update $SETTINGS." >&2; exit 1; }
+
+if [ -f "$KEYS" ] && ! grep -q '"claude-chat.find"' "$KEYS"; then
+  NEW_KEYS=$(jq '."mod:claude-chat" = ({"cmd-f": "claude-chat.find"} + (."mod:claude-chat" // {})) | .global = ({"cmd-f": "claude-chat.find"} + (.global // {}))' "$KEYS")
+  printf '%s\n' "$NEW_KEYS" > "$KEYS"
+  echo "Added ⌘F for the chat to $KEYS."
+fi
 
 mkdir -p "$(dirname "$SETTINGS")"
 [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"

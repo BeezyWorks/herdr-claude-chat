@@ -32,6 +32,7 @@ The first time you use the mic, macOS asks to let Herdr use the microphone. The 
 ## What install.sh changes
 
 - It copies `mods/*` into `~/.config/herdr-app/mods` and copies `themes/*` into `~/.config/herdr-app/themes`.
+- It adds ⌘F for the chat to `~/.config/herdr-app/keys.json`, unless you've already bound it there.
 - It adds four hooks to `~/.claude/settings.json`, which it backs up first:
   - `label-transcript.sh` tells the panel where the transcript is, and while the chat is open it asks Claude to write in chat style.
   - `open-chat.sh` opens new sessions in the chat.

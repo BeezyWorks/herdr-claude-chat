@@ -5,6 +5,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { appHome, closeOverlay, openOverlay, props, theme, terminals, agents, panes, spaces, settings, shared, setShared, run, hc, exec, home, watchFolder, writeTextFile, readTextFile, checking, pickFiles } from "herdr";
+import * as herdr from "herdr";
 import * as fs from "fs/promises";
 import { loadCommands, matchCommands } from "./commands.js";
 import { readUsage, levelColor } from "./usage.js";
@@ -417,6 +418,7 @@ export default class ClaudeChat extends View {
     });
     this.pollQueue(cx);
     cx.timer.every(QUEUE_POLL_MS, (cx) => this.pollQueue(cx));
+    this.listenForKeys(cx);
     this.syncMarks();
     cx.timer.every(machineOf(this.terminal) ? REMOTE_MARKS_POLL_MS : MARKS_POLL_MS, () => this.syncMarks());
     cx.timer.every(HELD_CHECK_MS, (cx) => { if (!this.isQuiet()) { this.releaseHeld(cx); this.watchDialog(cx); } if (!this.isPinned && this.isAtBottom()) this.isPinned = true; this.stickToBottom(); });
@@ -650,6 +652,17 @@ export default class ClaudeChat extends View {
     else if (name?.startsWith("background:")) this.openBackgroundWindow(name.slice("background:".length));
     else if (name === "find") this.openFind(cx);
     else this.setDropOpen(name || null, cx);
+  }
+
+  // Herdr takes the keys in its keys.json before the panel sees them, and hands them over as commands.
+  listenForKeys(cx) {
+    if (!herdr.nextCommand) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await herdr.nextCommand();
+        if (command === "find" && this.ownPane()?.focused) this.openFind(cx);
+      }
+    });
   }
 
   resetFindList() {
