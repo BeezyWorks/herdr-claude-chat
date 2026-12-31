@@ -4,14 +4,19 @@ import { exec } from "herdr";
 
 const MARK = "<<queue>>\n";
 const SEND_GAP_S = 5;
+const LOCK_ABANDONED_S = 5;
 
 const QUEUE_SCRIPT = `
 f="$HOME/.config/herdr-app/data/claude-chat/$2.queue"
 mkdir -p "$(dirname "$f")" && touch "$f"
-tries=0
+# A turn takes milliseconds, so a lock this old was left by a crash; a long wait alone only means a busy queue.
+is_abandoned() { [ -n "$(find "$f.lock" -maxdepth 0 -mtime +${LOCK_ABANDONED_S}s 2>/dev/null)" ]; }
 until mkdir "$f.lock" 2>/dev/null; do
-  tries=$((tries + 1))
-  [ "$tries" -gt 40 ] && rmdir "$f.lock" 2>/dev/null
+  # Looked at again once only one caller may clear it, so nobody clears the lock of whoever came next.
+  if is_abandoned && mkdir "$f.clearing" 2>/dev/null; then
+    is_abandoned && rmdir "$f.lock" 2>/dev/null
+    rmdir "$f.clearing"
+  fi
   sleep 0.05
 done
 trap 'rmdir "$f.lock"' EXIT

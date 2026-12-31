@@ -57,9 +57,13 @@ test("a lock left by a crash doesn't block the queue for good", () => withFleet(
   const { windows: [window] } = await both(fleet);
   const { queueOp, QueueOp, newQueueEntry } = await loadMod("claude-chat/queue.js", window.copy);
   const folder = path.join(window.mac.home, ".config/herdr-app/data/claude-chat");
-  fs.mkdirSync(path.join(folder, "t1.queue.lock"), { recursive: true });
-  const { queue } = await queueOp("t1", QueueOp.Add, JSON.stringify(newQueueEntry("after a crash")));
-  assert.equal(queue[0].text, "after a crash");
+  const lock = path.join(folder, "t1.queue.lock");
+  fs.mkdirSync(lock, { recursive: true });
+  fs.utimesSync(lock, 1, 1);
+  // Several find it at once: only one may clear it, and none may lose its turn.
+  const adds = Array.from({ length: 20 }, (_, i) => queueOp("t1", QueueOp.Add, JSON.stringify(newQueueEntry(`after a crash ${i}`))));
+  await Promise.all(adds);
+  assert.equal((await queueOp("t1", QueueOp.List)).queue.length, 20);
 }));
 
 test("a queue change whose answer got lost is made once, and its message isn't lost", () => withFleet(async (fleet) => {
