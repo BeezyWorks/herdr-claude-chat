@@ -20,7 +20,7 @@ import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, c
 import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
 import { readBox, isHint, isPastedChip, isWhole, isPartOf, isSameMessage } from "./sending.js";
 import { queueOp, QueueOp, newQueueEntry, newCallId } from "./queue.js";
-import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
+import { adjusted, startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 import { findHelperFile } from "./helpers.js";
 import { searchItems, snippetPieces } from "./search.js";
@@ -1204,7 +1204,7 @@ export default class ClaudeChat extends View {
         await stopRecording(recording);
         const text = await transcribe(recording);
         if (text) {
-          this.insertDictation(text);
+          this.insertDictation(await adjusted(text));
           this.voice = null;
         } else {
           const detail = await recordingError(recording);

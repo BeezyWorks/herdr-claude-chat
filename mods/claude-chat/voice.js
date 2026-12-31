@@ -1,4 +1,4 @@
-import { exec, home } from "herdr";
+import { appHome, exec, home, readTextFile } from "herdr";
 
 const WHISPER_CANDIDATES = ["/opt/homebrew/bin/whisper-cli", "/usr/local/bin/whisper-cli"];
 const FFMPEG_CANDIDATES = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"];
@@ -53,11 +53,25 @@ export async function stopRecording({ pid }) {
   await sh(`kill -INT ${pid} 2>/dev/null; i=0; while kill -0 ${pid} 2>/dev/null && [ $i -lt ${STOP_WAIT_MS / STOP_POLL_MS} ]; do sleep 0.1; i=$((i+1)); done; kill -9 ${pid} 2>/dev/null; true`);
 }
 
+// Mattaniah's Hebrew words, kept on roburt, make both steps better. Only on a Mac set up for them (herdr-pocket's
+// desktop/install.sh leaves here.js), so nothing said on any other Mac goes there.
+const WORDS_SERVER = "https://roburt.tail1351b3.ts.net:11443/api";
+const WORDS_IN_PROMPT = 45;
+async function askWords(name, body, seconds) {
+  if (!await readTextFile(`${appHome()}/mods/top/here.js`).catch(() => null)) return null;
+  const { code, stdout } = await exec("curl", ["-sS", "--max-time", String(seconds), "-H", "content-type: application/json", "--data-raw", JSON.stringify(body), `${WORDS_SERVER}/${name}`], { timeout: (seconds + 2) * 1000 }).catch(() => ({ code: 1 }));
+  if (code !== 0) return null;
+  try { const answer = JSON.parse(stdout); return answer.ok ? answer : null; } catch { return null; }
+}
+// The words it still got wrong, put right; as it was if that can't be done quickly.
+export const adjusted = async (text) => (await askWords("adjust", { text }, 9))?.text ?? text;
+
 export async function transcribe({ path }) {
   const whisper = await firstExisting(WHISPER_CANDIDATES);
   if (!whisper) throw new Error("whisper.cpp isn't installed (brew install whisper-cpp)");
   await ensureModel();
-  const result = await sh(`${quote(whisper)} -m ${quote(modelPath())} -f ${quote(path)} -nt -np -l en 2>/dev/null; rm -f ${quote(path)} ${quote(path)}.log`, 120000);
+  const known = (await askWords("words", {}, 2))?.words.slice(0, WORDS_IN_PROMPT).map(({ word }) => word).join(", ");
+  const result = await sh(`${quote(whisper)} -m ${quote(modelPath())} -f ${quote(path)} -nt -np -l en${known ? ` --prompt ${quote(`${known}.`)}` : ""} 2>/dev/null; rm -f ${quote(path)} ${quote(path)}.log`, 120000);
   return result.stdout.replace(/\[[A-Z_ ]+\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
 }
 
