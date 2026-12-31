@@ -24,6 +24,8 @@ import { startRecording, stopRecording, transcribe, recordingError } from "./voi
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 import { findHelperFile } from "./helpers.js";
 import { searchItems, snippetPieces } from "./search.js";
+import { ArtifactKind, ARTIFACT_LIST_WIDTH, SNAPSHOT_ASPECT, artifactsOfChat, artifactsOfSteps, manifestPath, openLabel, parseManifest } from "./artifacts.js";
+import { artifactsState, artifactsStateKey, openArtifacts } from "./artifacts-window.js";
 import { sheetLayout, SHEET_BAR_HEIGHT, BACKGROUND_LIST_WIDTH, BackgroundKind, backgroundState, backgroundStateKey, backgroundSheetKey, defaultSelection, openBackground } from "./background.js";
 
 // macOS's San Francisco, as Messages uses.
@@ -245,6 +247,8 @@ const TICKET_LIMIT = 12;
 const PASTE_PREVIEW_LINES = 4;
 const PASTE_PREVIEW_CHARS = 360;
 const PASTE_THUMB = 64;
+// An SVG drawn in currentColor or black vanishes on the dark theme, so artifacts get a white sheet like a viewer would.
+const SVG_BACKDROP = "#FFFFFF";
 const MARKER_CACHE_LIMIT = 20000;
 const DRAFT_EDIT_MAX_ROWS = 14;
 const STATUS_LABELS = { done: "Done", working: "Working on it", skipped: "Skipped" };
@@ -272,6 +276,38 @@ const PALETTE = {
     press: "#1C1C1E", ringTrack: "#3A3A3C", code: "#1C1C1E", avatar: "#2C2C2E", red: "#FF6961", amber: "#FF9F0A", amberWash: "#33270F", important: "#A86400", iconHover: "#2E2E31",
   },
 };
+
+const DEFAULT_BROWSER_LOOKUP =
+  'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("https://claude.ai")).path.js';
+
+let defaultBrowser;
+
+// A plain `open` hands a file to its default app, which for Markdown is an editor, not a browser.
+function browserApp() {
+  defaultBrowser ??= exec("osascript", ["-l", "JavaScript", "-e", DEFAULT_BROWSER_LOOKUP])
+    .then((result) => checkedStdout(result, "osascript").trim() || null)
+    .catch((error) => { console.log(`claude-chat: couldn't find the default browser: ${error}`); return null; });
+  return defaultBrowser;
+}
+
+async function openInBrowser(path) {
+  const app = await browserApp();
+  const result = await exec("open", app ? ["-a", app, path] : [path]).catch((error) => ({ code: 1, stderr: String(error) }));
+  if (result.code !== 0) console.log(`claude-chat: couldn't open ${path}: ${result.stderr}`);
+}
+
+function openArtifactExternally(artifact) {
+  if (artifact.url) openUrl(artifact.url);
+  else void openInBrowser(artifact.path);
+}
+
+async function svgAspect(path) {
+  const text = (await readTextFile(path).catch(() => null)) ?? "";
+  const box = text.match(/viewBox=["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/);
+  const width = Number(box?.[1] ?? text.match(/<svg[^>]*\swidth=["']([\d.]+)/)?.[1]);
+  const height = Number(box?.[2] ?? text.match(/<svg[^>]*\sheight=["']([\d.]+)/)?.[1]);
+  return width > 0 && height > 0 ? height / width : 0.6;
+}
 
 function checkedStdout(result, what) {
   if (result.code !== 0) throw new Error(result.stderr.trim() || `${what} exited ${result.code}`);
@@ -338,6 +374,7 @@ export default class ClaudeChat extends View {
     this.held = [];
     this.size = { width: 600, height: 800 };
     if (props()?.helper) return this.initHelper(cx);
+    if (props()?.artifacts) return this.initArtifactsPart(cx);
     if (props()?.background || props()?.scriptHeader || props()?.emptyBackground) return this.initBackgroundPart(cx);
     this.transcript = emptyTranscript();
     this.path = null;
@@ -983,6 +1020,7 @@ export default class ClaudeChat extends View {
         this.updateShelf(cx);
         this.publishHelpers();
         this.clearReadError();
+        this.updateArtifacts(cx);
         this.stickToBottom();
       } catch (error) {
         if (this.load !== load) return;
@@ -2085,6 +2123,159 @@ export default class ClaudeChat extends View {
     else this.openBackgroundWindow(null);
   }
 
+  // The artifact-viewer mod's manifest for this session, with each picture copied where GPUI's image() can load it.
+  updateArtifacts(cx) {
+    if (machineOf(this.terminal) || !this.path || this.isReadingArtifacts) return;
+    this.isReadingArtifacts = true;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(manifestPath(home(), this.path)).catch(() => null);
+        if (text && text !== this.artifactsText) {
+          this.artifactsText = text;
+          this.manifestArtifacts = await Promise.all(parseManifest(text).map((artifact) => this.withPicture(artifact)));
+        }
+        const artifacts = artifactsOfChat(this.transcript.items, this.manifestArtifacts ?? []);
+        const key = JSON.stringify(artifacts);
+        if (key === this.artifactsKey) return;
+        this.artifactsKey = key;
+        this.artifacts = artifacts;
+        setShared(artifactsStateKey(this.terminal), { artifacts });
+        cx.notify();
+      } catch (error) {
+        console.log(`claude-chat: couldn't read the artifacts manifest: ${error}`);
+      } finally {
+        this.isReadingArtifacts = false;
+      }
+    });
+  }
+
+  async withPicture(artifact) {
+    const source = artifact.kind === ArtifactKind.Svg ? artifact.path : artifact.snapshot?.status === "ready" ? artifact.snapshot.file : null;
+    if (!source) return { ...artifact, shown: null, aspect: SNAPSHOT_ASPECT };
+    const shown = await this.localImagePath(source).catch((error) => {
+      console.log(`claude-chat: couldn't copy artifact picture ${source}: ${error}`);
+      return null;
+    });
+    return { ...artifact, shown, aspect: artifact.kind === ArtifactKind.Svg ? await svgAspect(artifact.path) : SNAPSHOT_ASPECT };
+  }
+
+  toggleArtifactsWindow(selected = null) {
+    const id = this.openSheetId(`artifacts-${this.terminal}`);
+    if (id && !selected) return closeOverlay(id);
+    openArtifacts(this.terminal, selected ?? this.artifacts?.[0]?.id ?? null, this.backgroundGeometry());
+  }
+
+  artifactThumb(c, artifact, width) {
+    const height = Math.round(width * Math.min(artifact.aspect ?? SNAPSHOT_ASPECT, 1.4));
+    const backdrop = artifact.kind === ArtifactKind.Svg ? SVG_BACKDROP : c.code;
+    const frame = div().flex_none().w(width).h(height).rounded(8).overflow_hidden().border_1().border_color(c.hairline).bg(backdrop);
+    if (artifact.shown) return frame.child(image(artifact.shown).w(width).h(Math.round(width * (artifact.aspect ?? SNAPSHOT_ASPECT))));
+    const label = artifact.kind === ArtifactKind.Markdown ? "MD" : artifact.snapshot?.status === "pending" ? "…" : artifact.kind.toUpperCase();
+    return frame.flex().items_center().justify_center().child(div().text_size(11).font_semibold().text_color(c.meta).child(label));
+  }
+
+  artifactCard(c, artifact, rowId) {
+    const key = `${rowId}-${artifact.id}`;
+    return h_flex().id(`artifact-card-${key}`).ml(12).mt(6).p(8).gap(10).items_start().rounded(14)
+      .max_w(Math.min(this.bubbleWidth(), 420)).bg(c.theirs)
+      .child(div().id(`artifact-thumb-${key}`).cursor_pointer().on_click(() => this.toggleArtifactsWindow(artifact.id))
+        .child(this.artifactThumb(c, artifact, 96)))
+      .child(v_flex().flex_1().min_w(0).gap(2).pt(2)
+        .child(div().text_size(10).font_semibold().text_color(c.blue).child(`ARTIFACT · ${artifact.kind.toUpperCase()}`))
+        .child(div().text_size(13).font_semibold().text_color(c.text).child(artifact.title))
+        .child(div().truncate().text_size(10.5).text_color(c.meta).child(artifact.path.split("/").pop()))
+        .child(h_flex().pt(6).gap(6)
+          .child(this.pillButton(c, `artifact-view-${key}`, "View", c.blue, () => this.toggleArtifactsWindow(artifact.id)))
+          .child(this.pillButton(c, `artifact-open-${key}`, openLabel(artifact), c.meta, () => openArtifactExternally(artifact)))));
+  }
+
+  pillButton(c, id, label, color, action) {
+    return div().id(id).px(9).py(3).rounded(10).cursor_pointer().bg(`${color}1F`).hover((s) => s.bg(`${color}33`))
+      .text_size(11.5).font_medium().text_color(color)
+      .on_click(() => action())
+      .child(label);
+  }
+
+  // The Artifacts window: the session's artifacts on the left, the chosen one drawn natively on the right.
+  initArtifactsPart(cx) {
+    this.artifactsPart = true;
+    this.artifactSelected = props().artifacts.selected ?? null;
+    this.artifactTexts = new Map();
+    this.artifactScroll = ScrollHandle.new();
+    cx.timer.every(1000, (cx) => cx.notify());
+  }
+
+  renderArtifacts() {
+    const c = this.palette();
+    const { artifacts } = artifactsState(this.terminal);
+    const current = artifacts.find((a) => a.id === this.artifactSelected) ?? artifacts[0];
+    return h_flex().id("artifacts-root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
+      .child(this.artifactList(c, artifacts, current))
+      .child(current ? this.artifactDetail(c, current) : v_flex().flex_1().items_center().justify_center()
+        .child(div().text_size(13).text_color(c.meta).child("No artifacts in this chat yet.")));
+  }
+
+  artifactList(c, artifacts, current) {
+    const row = (artifact) => {
+      const isSelected = artifact.id === current?.id;
+      return h_flex().id(`artifact-row-${artifact.id}`).gap(9).items_center().px(9).py(7).rounded(10).cursor_pointer()
+        .bg(isSelected ? `${c.blue}22` : c.header).hover((s) => s.bg(isSelected ? `${c.blue}22` : c.press))
+        .on_click((_e, cx) => { this.artifactSelected = artifact.id; cx.notify(); })
+        .child(this.artifactThumb(c, artifact, 34))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().text_size(12.5).font_medium().text_color(c.text).child(artifact.title))
+          .child(div().truncate().text_size(10.5).text_color(c.meta).child(`${artifact.kind.toUpperCase()} · ${artifact.path.split("/").pop()}`)));
+    };
+    return v_flex().flex_none().w(ARTIFACT_LIST_WIDTH).h_full().bg(c.header).border_r(1).border_color(c.hairline)
+      .child(v_flex().flex_none().px(12).pt(12).pb(4)
+        .child(div().text_size(14).font_semibold().text_color(c.text).child("Artifacts"))
+        .child(div().text_size(11).text_color(c.meta).child(`${artifacts.length} in this chat`)))
+      .child(v_flex().id("artifact-list").flex_1().min_h(0).px(5).pb(8).overflow_y_scrollbar().children(artifacts.map(row)));
+  }
+
+  artifactDetail(c, artifact) {
+    const width = Math.max(200, (this.size?.width ?? 900) - ARTIFACT_LIST_WIDTH - 40);
+    const header = h_flex().flex_none().h(RAIL_HEADER_HEIGHT).px(14).gap(10).items_center().border_b(1).border_color(c.hairline)
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(13.5).font_semibold().text_color(c.text).child(artifact.title))
+        .child(div().truncate().text_size(10.5).text_color(c.meta).font_family("SF Mono").child(artifact.path)))
+      .child(h_flex().id("artifact-open").flex_none().gap(6).items_center().px(10).py(5).rounded(9).cursor_pointer()
+        .bg(`${c.blue}1F`).hover((s) => s.bg(`${c.blue}33`)).on_click(() => openArtifactExternally(artifact))
+        .child(svg("mods/claude-chat/icons/external-link.svg").size(13).text_color(c.blue))
+        .child(div().text_size(12).font_medium().text_color(c.blue).child(openLabel(artifact))));
+    return v_flex().flex_1().min_w(0).h_full()
+      .on_size_change((size, cx) => { this.size = { width: size.width + ARTIFACT_LIST_WIDTH, height: size.height }; cx.notify(); })
+      .child(header)
+      .child(v_flex().id(`artifact-body-${artifact.id}`).flex_1().min_h(0).p(16).overflow_y_scrollbar()
+        .child(this.artifactBody(c, artifact, width)));
+  }
+
+  artifactBody(c, artifact, width) {
+    if (artifact.kind === ArtifactKind.Markdown) {
+      const key = `${artifact.path}@${artifact.version}`;
+      if (!this.artifactTexts.has(key)) {
+        this.artifactTexts.set(key, null);
+        readTextFile(artifact.path).then((text) => this.artifactTexts.set(key, text ?? "_This file is gone._"))
+          .catch((error) => this.artifactTexts.set(key, `_Couldn't read this file: ${error}_`));
+      }
+      const text = this.artifactTexts.get(key);
+      return div().w_full().text_size(13.5).text_color(c.text)
+        .child(text === null ? div().text_color(c.meta).child("Loading…") : TextView.markdown(`artifact-md-${artifact.id}-${artifact.version}`, text).selectable(true));
+    }
+    if (!artifact.shown) {
+      const note = artifact.snapshot?.status === "pending" ? "Taking a snapshot…"
+        : artifact.snapshot?.error ?? "No snapshot yet. Open it in the browser to see it.";
+      return div().text_size(12.5).text_color(c.meta).child(note);
+    }
+    const shown = Math.min(width, 1280);
+    return v_flex().gap(8)
+      .child(div().rounded(10).overflow_hidden().border_1().border_color(c.hairline)
+        .when(artifact.kind === ArtifactKind.Svg, (el) => el.bg(SVG_BACKDROP))
+        .child(image(artifact.shown).w(shown).h(Math.round(shown * (artifact.aspect ?? SNAPSHOT_ASPECT)))))
+      .when(artifact.kind === ArtifactKind.Html, (el) => el.child(div().text_size(11).text_color(c.faint)
+        .child("A snapshot of the first screen. Open it in the browser to scroll or click.")));
+  }
+
   scripts() {
     return [...(this.transcript?.scripts?.values() ?? [])].reverse();
   }
@@ -2209,6 +2400,7 @@ export default class ClaudeChat extends View {
   render() {
     if (this.helper) return this.renderHelper();
     if (this.part) return this.renderPart();
+    if (this.artifactsPart) return this.renderArtifacts();
     const c = this.palette();
     const status = this.agent()?.status ?? "unknown";
     return v_flex().id("root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
@@ -2284,6 +2476,8 @@ export default class ClaudeChat extends View {
       .when(this.waitingCount() > 0, (el) => el.child(this.questionsButton(c)))
       .when(this.pins().length > 0, (el) => el.child(this.pinsButton(c)))
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
+      .when((this.artifacts?.length ?? 0) > 0, (el) => el.child(this.iconButton(c, "artifacts-toggle", "mods/claude-chat/icons/image.svg",
+        `${this.artifacts.length} artifacts`, Boolean(this.openSheetId(`artifacts-${this.terminal}`)), () => this.toggleArtifactsWindow())))
       .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "links-toggle", "mods/claude-chat/icons/git-pull-request.svg",
         "Pull requests and links", this.drop === "links", (cx) => this.toggleDrop("links", cx))))
       .child(this.iconButton(c, "find-toggle", "mods/claude-chat/icons/search.svg", "Search this chat (⌘F)",
@@ -3333,7 +3527,8 @@ export default class ClaudeChat extends View {
     return v_flex().w_full().items_start().pt(startsRun ? 12 : 6)
       .when(startsRun, (el) => el.child(div().pl(12).pb(3).text_size(11).font_medium().text_color(model.color).child(model.name)))
       .child(title)
-      .when(isOpen, (el) => el.child(v_flex().w_full().pl(16).pt(2).gap(1).children(item.steps.map((step) => this.step(c, step)))));
+      .when(isOpen, (el) => el.child(v_flex().w_full().pl(16).pt(2).gap(1).children(item.steps.map((step) => this.step(c, step)))))
+      .children(artifactsOfSteps(item.steps, this.manifestArtifacts ?? []).map((artifact) => this.artifactCard(c, artifact, item.id)));
   }
 
   step(c, step) {
