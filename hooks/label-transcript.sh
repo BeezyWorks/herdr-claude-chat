@@ -8,6 +8,14 @@ TRANSCRIPT=$(printf '%s' "$INPUT" | tr -d '\n' | sed -nE 's/.*[{,]"transcript_pa
 EVENT=$(printf '%s' "$INPUT" | tr -d '\n' | sed -nE 's/.*[{,]"hook_event_name":"([^"]*)".*/\1/p')
 PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"
 [ -n "$TRANSCRIPT" ] && hc label "$HC_TERMINAL_ID" "claude.transcript=$TRANSCRIPT" >/dev/null 2>&1
+# When you last talked to this session, from anywhere (a chat, the terminal, the phone), or started it: the sidebar's
+# Recent list goes by it. Claude Code's own notes about background work arrive as prompts too, and don't count.
+case "$EVENT" in
+  UserPromptSubmit) printf '%s' "$INPUT" | grep -qE '[{,]"prompt":"(\\n| )*(<task-notification>|\[SYSTEM NOTIFICATION)' && TALKED="" || TALKED=yes ;;
+  SessionStart) printf '%s' "$INPUT" | grep -qE '[{,]"source":"(startup|clear)"' && TALKED=yes || TALKED="" ;;
+  *) TALKED="" ;;
+esac
+[ -n "$TALKED" ] && hc label "$HC_TERMINAL_ID" "claude.talked=$(date +%s)" >/dev/null 2>&1
 FLAG="$HOME/.config/herdr-app/data/claude-chat/$HC_TERMINAL_ID.chat"
 # The full note goes out once per conversation; a start, resume, /clear or compaction may drop it, so it goes out again after one.
 NOTED="$HOME/.config/herdr-app/data/claude-chat/$HC_TERMINAL_ID.noted"
