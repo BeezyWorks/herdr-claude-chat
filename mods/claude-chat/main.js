@@ -110,7 +110,6 @@ const SUGGESTION_LIMIT = 60;
 const SUGGESTION_ROWS = 8;
 const PICKER_CONTEXT = "ClaudeChatPicker";
 const CHAT_CONTEXT = "ClaudeChat";
-const FIND_CONTEXT = "ClaudeChatFind";
 const FIND_STEP = 50;
 const FOUND_MS = 2500;
 // Jumping far back shows the messages around the one found, not everything since: drawing thousands at once is slow.
@@ -338,9 +337,6 @@ export default class ClaudeChat extends View {
       { keystroke: "escape", action: "claude-chat-picker-close", context: `${PICKER_CONTEXT} > Input` },
       { keystroke: "cmd-f", action: "claude-chat-find", context: CHAT_CONTEXT },
       { keystroke: "cmd-f", action: "claude-chat-find", context: `${CHAT_CONTEXT} > Input` },
-      { keystroke: "up", action: "claude-chat-find-up", context: `${FIND_CONTEXT} > Input` },
-      { keystroke: "down", action: "claude-chat-find-down", context: `${FIND_CONTEXT} > Input` },
-      { keystroke: "escape", action: "claude-chat-find-close", context: `${FIND_CONTEXT} > Input` },
     ]);
     this.findInput = InputState.new({ placeholder: "Search this chat" });
     this.findScroll = ScrollHandle.new();
@@ -751,11 +747,15 @@ export default class ClaudeChat extends View {
   }
 
   findField(c) {
-    return h_flex().id("find-field").key_context(FIND_CONTEXT).gap(8).px(12).h(36).items_center().rounded(18)
+    return h_flex().id("find-field").gap(8).px(12).h(36).items_center().rounded(18)
       .bg(c.field).border_1().border_color(c.blueRing)
-      .on_action("claude-chat-find-up", (_e, cx) => this.moveFind(-1, cx))
-      .on_action("claude-chat-find-down", (_e, cx) => this.moveFind(1, cx))
-      .on_action("claude-chat-find-close", (_e, cx) => this.closeFind(cx))
+      .on_key_down((e, cx) => {
+        if (e.key === "up") this.moveFind(-1, cx);
+        else if (e.key === "down") this.moveFind(1, cx);
+        else if (e.key === "escape") this.closeFind(cx);
+        else return;
+        cx.stop_propagation();
+      })
       .child(svg("mods/claude-chat/icons/search.svg").size(14).text_color(c.meta))
       .child(div().flex_1().min_w(0).text_size(14).text_color(c.text).child(Input.new(this.findInput)));
   }
