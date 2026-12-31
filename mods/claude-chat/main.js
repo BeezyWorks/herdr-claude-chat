@@ -13,6 +13,7 @@ import { readDialog, keysToChoose } from "./prompt.js";
 import { parseRequest, isAsk, emptyAnswer, isAnswered, pick, askOutput, allowOutput, denyOutput, describeRequest, suggestionLabel } from "./ask.js";
 import { collectLinks, fetchPr, fetchBranchPr, openUrl, PrState, PR_STATE_LABELS } from "./shelf.js";
 import { parseFindings, pickedNumbers, answerText, tagTone, TagTone } from "./findings.js";
+import { parseDone, DoneKind } from "./done.js";
 import { parseStatus, parsePluginMessage, splitPastes, PASTE_TAG, linkTickets, collectTickets } from "./extras.js";
 import { MarkOp, addMarks, missingLines, readMarks } from "./marks.js";
 import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
@@ -2210,7 +2211,9 @@ export default class ClaudeChat extends View {
     if (updates.length > 0 && !body) return this.updateLine(c, item, updates);
     const question = isQuestion ? this.questionState(item) : null;
     const { card, status, draftTo } = splitMarkers(item.text);
+    const done = isDone && !card && !status ? parseDone(body) : null;
     const bubble = card ? this.findingsCard(c, item, { title: card, body, options, question })
+      : done ? this.doneCard(c, item, done)
       : status ? this.statusCard(c, item, status, body)
       : draftTo ? this.draftCard(c, item, draftTo, body)
       : IMAGE_LINE.test(item.text.trim()) ? this.picture(c, item)
@@ -2230,7 +2233,7 @@ export default class ClaudeChat extends View {
       .when(Boolean(pin), (el) => el.child(tag("mods/claude-chat/icons/pin.svg", c.blue, `Pinned · ${pin}`)))
       .when(Boolean(question), (el) => el.child(tag("mods/claude-chat/icons/question.svg", question.isAnswered ? c.meta : c.blue,
         question.isAnswered ? "Answered" : "Waiting on you")))
-      .when(isDone, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
+      .when(isDone && !done, (el) => el.child(tag("mods/claude-chat/icons/check.svg", c.green, "Done")))
       .when(isProgress, (el) => el.child(tag("mods/claude-chat/icons/layers.svg", c.meta, "Working on it")))
       .child(h_flex().items_center().gap(4).child(bubble).child(this.replyButton(c, item))
         .when(!this.helper, (el) => el.child(this.copyButton(c, item)).child(this.pinButton(c, item)))
@@ -2437,6 +2440,56 @@ export default class ClaudeChat extends View {
         .child(v_flex().min_w(0)
           .child(div().truncate().text_size(15).font_semibold().text_color(c.text).child(title))
           .when(Boolean(subtitle), (el) => el.child(div().text_size(12).text_color(c.meta).child(subtitle)))));
+  }
+
+  doneChips(c, done) {
+    const chip = (label, isChecked) => h_flex().gap(4).items_center().px(8).py(2).rounded(9)
+      .bg(isChecked === false ? c.amberWash : c.field).border_1().border_color(isChecked === false ? c.important : c.hairline)
+      .child(div().text_size(11.5).font_semibold().text_color(isChecked === false ? c.amber : c.green).child(isChecked === false ? "–" : "✓"))
+      .child(div().text_size(11.5).text_color(c.text).child(label));
+    const shipped = (label) => div().px(8).py(2).rounded(9).bg(c.field).border_1().border_color(c.hairline)
+      .text_size(11.5).text_color(c.meta).child(label);
+    return [...done.checked.map((l) => chip(l, true)), ...done.unchecked.map((l) => chip(l, false)), ...done.shipped.map(shipped)];
+  }
+
+  doneCard(c, item, done) {
+    const markdown = (key, text) => TextView.markdown(`dn-${item.id}-${key}`, linkTickets(text, this.ticketConfig())).selectable(true);
+    const chips = this.doneChips(c, done);
+    const check = (size, tint) => div().flex_none().size(size).rounded(size / 2).bg(tint).flex().items_center().justify_center()
+      .child(svg("mods/claude-chat/icons/check.svg").size(size * 0.6).text_color(MESSAGE_TEXT));
+    if (done.kind === DoneKind.Line) {
+      return h_flex().max_w(this.bubbleWidth()).flex_wrap().gap(6).items_center().px(12).py(8).rounded(18).bg(c.theirs)
+        .child(check(18, c.green))
+        .child(div().text_size(13.5).text_color(c.text).child(markdown("t", done.title)))
+        .children(chips);
+    }
+    const tint = done.kind === DoneKind.Fix ? c.blue : c.green;
+    const head = h_flex().gap(10).items_start().px(14).pt(12).pb(8)
+      .child(check(24, tint))
+      .child(v_flex().min_w(0).flex_1()
+        .child(div().text_size(15).font_semibold().text_color(c.text).child(markdown("t", done.title)))
+        .when(Boolean(done.subtitle), (el) => el.child(div().text_size(12.5).text_color(c.meta).child(markdown("s", done.subtitle)))));
+    const label = (text, color) => div().flex_none().w(46).pt(2).text_size(10.5).font_semibold().text_color(color).child(text.toUpperCase());
+    const flowRow = (key, text, color) => h_flex().gap(8).items_start().child(label(key, color))
+      .child(div().flex_1().min_w(0).text_size(13.5).text_color(c.text).child(markdown(key, text)));
+    const flow = [["Was", done.was, c.meta], ["Why", done.why, c.meta], ["Now", done.now, c.green]].filter(([, text]) => Boolean(text));
+    const askRow = (ask, index) => h_flex().gap(9).items_start().px(14).py(9)
+      .when(index > 0, (el) => el.border_t_1().border_color(c.hairline))
+      .child(check(18, c.green))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().pl(7).border_l_2().border_color(c.faint).text_size(12).text_color(c.meta).child(ask.quote))
+        .child(div().text_size(13.5).text_color(c.text).child(markdown(`a${index}`, ask.answer || "Done"))));
+    return v_flex().w(Math.min(this.bubbleWidth(), FINDINGS_CARD_WIDTH)).rounded(20).overflow_hidden().bg(c.theirs)
+      .child(head)
+      .when(Boolean(done.try), (el) => el.child(h_flex().mx(12).mb(8).gap(8).items_start().px(11).py(7).rounded(12).bg(`${c.blue}1A`)
+        .child(div().flex_none().pt(1).text_size(10.5).font_semibold().text_color(c.blue).child("TRY"))
+        .child(div().flex_1().min_w(0).text_size(13).text_color(c.text).child(markdown("try", done.try)))))
+      .when(flow.length > 0, (el) => el.child(v_flex().gap(6).px(14).pb(10).children(flow.map(([key, text, color]) => flowRow(key, text, color)))))
+      .when(done.bullets.length > 0, (el) => el.child(div().px(14).pb(8).text_size(13.5).text_color(c.text)
+        .child(markdown("b", done.bullets.map((b) => `- ${b}`).join("\n")))))
+      .when(done.asks.length > 0, (el) => el.child(v_flex().mx(6).mb(6).rounded(14).overflow_hidden().bg(c.field).children(done.asks.map(askRow))))
+      .when(done.notes.length > 0, (el) => el.child(div().px(14).pb(8).text_size(13).text_color(c.text).child(markdown("n", done.notes.join("\n\n")))))
+      .when(chips.length > 0, (el) => el.child(h_flex().flex_wrap().gap(6).px(12).py(8).border_t_1().border_color(c.hairline).bg(c.header).children(chips)));
   }
 
   statusCard(c, item, title, body) {
