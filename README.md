@@ -11,6 +11,7 @@ The terminal is still running underneath. The chat reads its transcript and type
 - The mic records your voice and turns it into text on your own Mac (whisper.cpp). The audio never leaves your machine.
 - A shelf under the header pins the pull requests and Slack messages the chat is about: the branch's PR, plus any linked in the chat, with each PR's ticket and status (draft, in review, approved, conflicts, merged). Click one to open it. PRs need the `gh` CLI.
 - Helpers (subagents) and background scripts get their own sheet: the layers button in the header lists them with a live status. Click a helper to watch its conversation, or a script to watch its output in a real terminal, in a rail on the right of the chat.
+- ⌘F (or the magnifier in the header) searches your messages and Claude's replies for the words you type, and jumps to the one you pick. It's plain matching on your Mac, so it uses no tokens.
 - Claude can mark a bubble as important, and pin things you'll want again (a dev server's URL, a file it made, a command) to a Pinned sheet in the header.
 - The header shows the model, the session's token count and cost, and rings for your 5-hour and weekly limits.
   The buttons on the right open a shell in the project folder and the real terminal ("under the hood").

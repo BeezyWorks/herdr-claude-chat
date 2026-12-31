@@ -19,6 +19,7 @@ import { queueOp, QueueOp, newQueueEntry } from "./queue.js";
 import { startRecording, stopRecording, transcribe, recordingError } from "./voice.js";
 import { chatTokens, runOutputTokens, addLines, emptyTranscript, ItemKind, HelperStatus, stepsTitle, stepSummary, stepDetail } from "./transcript.js";
 import { findHelperFile } from "./helpers.js";
+import { searchItems, snippetPieces } from "./search.js";
 import { sheetLayout, SHEET_BAR_HEIGHT, BACKGROUND_LIST_WIDTH, BackgroundKind, backgroundState, backgroundStateKey, backgroundSheetKey, defaultSelection, openBackground } from "./background.js";
 
 // macOS's San Francisco, as Messages uses.
@@ -91,6 +92,15 @@ if ($ARGV[3]) { my $j = index($out, "\n"); $out = substr($out, $j + 1); }
 $out = join("", grep { index($_, "\"type\":\"api-request") < 0 } split(/^/m, $out));
 $out =~ s/"data":"[A-Za-z0-9+\/=]{1000,}"/"data":""/g;
 print $used, "\n", $out;`;
+// The messages from before the tail, for searching them: whole lines from an offset until past the tail's start, without
+// tool calls and their output. Stops early once it has enough for one trip. Prints where it got to, then the lines.
+const OLDER_SCRIPT = String.raw`open(F, "<:raw", $ARGV[0]) or die "$!\n"; my $at = $ARGV[1]; seek(F, $at, 0); my $out = "";
+while ($at <= $ARGV[2] && length($out) < $ARGV[3] && defined(my $l = <F>)) { $at += length($l);
+next if index($l, "\"type\":\"tool_result\"") >= 0 || index($l, "\"type\":\"api-request") >= 0;
+next unless index($l, "\"type\":\"text\"") >= 0 || index($l, "\"type\":\"user\"") >= 0 || index($l, "\"queue-operation\"") >= 0 || index($l, "\"queued_command\"") >= 0;
+$l =~ s/"data":"[A-Za-z0-9+\/=]{1000,}"/"data":""/g; $out .= $l; }
+print $at, "\n", $out;`;
+const OLDER_TRIP_BYTES = 1000000;
 const SIZE_SCRIPT = 'print -s $ARGV[0]';
 const SHOWN_STEP = 60;
 const MESSAGE_TEXT = "#FFFFFF";
@@ -98,6 +108,14 @@ const STAMP_GAP_MS = 10 * 60 * 1000;
 const SUGGESTION_LIMIT = 60;
 const SUGGESTION_ROWS = 8;
 const PICKER_CONTEXT = "ClaudeChatPicker";
+const CHAT_CONTEXT = "ClaudeChat";
+const FIND_CONTEXT = "ClaudeChatFind";
+const FIND_STEP = 50;
+const FOUND_MS = 2500;
+// Jumping far back shows the messages around the one found, not everything since: drawing thousands at once is slow.
+const FAR_BACK = 240;
+const BEFORE_FOUND = 10;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const CODE_FENCE = /```[^\n]*\n([\s\S]*?)```/g;
 const COPIED_MS = 1500;
 const HELPER_POLL_MS = 1500;
@@ -266,6 +284,18 @@ const clock = (at) => {
   const hour = time.getHours() % 12 || 12;
   return `${hour}:${String(time.getMinutes()).padStart(2, "0")} ${time.getHours() < 12 ? "AM" : "PM"}`;
 };
+const dayAndClock = (at) => {
+  if (!at) return "";
+  const [day, today] = [new Date(at), new Date()];
+  if (day.toDateString() === today.toDateString()) return clock(at);
+  const year = day.getFullYear() === today.getFullYear() ? "" : ` ${day.getFullYear()}`;
+  return `${MONTHS[day.getMonth()]} ${day.getDate()}${year}, ${clock(at)}`;
+};
+// A message's own words, without the marker lines' signs or the message it quotes.
+const searchableText = (item) => {
+  const { card, status, pin, body, options } = splitMarkers(item.text);
+  return [card ?? status ?? pin, body, ...options].filter(Boolean).join("\n").replace(PASTE_TAG, " ");
+};
 
 // A gray sheet with the white terminal set into it, so it stands apart from the white chat.
 // Square on top so it hangs from the header; the bar mod rounds the bottom.
@@ -283,7 +313,7 @@ export default class ClaudeChat extends View {
     if (this.isLoading && !checking()) this.logSend("reloaded while reading the transcript", "starting over");
     // Saving or installing a mod reloads it in place: work that was under way never finishes, but the marks it left on
     // this object stay, and would block the same work for good.
-    Object.assign(this, { load: null, isLoading: false, isStale: false, isAnswering: false, isAskSending: false, isQueuePolling: false, isReleasing: false, isSyncingMarks: false });
+    Object.assign(this, { load: null, isLoading: false, isStale: false, isAnswering: false, isAskSending: false, isQueuePolling: false, isReleasing: false, isSyncingMarks: false, tailStart: 0, older: null, lastShown: null, foundId: null });
     this.pending = [];
     this.held = [];
     this.size = { width: 600, height: 800 };
@@ -305,7 +335,20 @@ export default class ClaudeChat extends View {
       { keystroke: "up", action: "claude-chat-picker-up", context: `${PICKER_CONTEXT} > Input` },
       { keystroke: "down", action: "claude-chat-picker-down", context: `${PICKER_CONTEXT} > Input` },
       { keystroke: "escape", action: "claude-chat-picker-close", context: `${PICKER_CONTEXT} > Input` },
+      { keystroke: "cmd-f", action: "claude-chat-find", context: CHAT_CONTEXT },
+      { keystroke: "cmd-f", action: "claude-chat-find", context: `${CHAT_CONTEXT} > Input` },
+      { keystroke: "up", action: "claude-chat-find-up", context: `${FIND_CONTEXT} > Input` },
+      { keystroke: "down", action: "claude-chat-find-down", context: `${FIND_CONTEXT} > Input` },
+      { keystroke: "escape", action: "claude-chat-find-close", context: `${FIND_CONTEXT} > Input` },
     ]);
+    this.findInput = InputState.new({ placeholder: "Search this chat" });
+    this.findScroll = ScrollHandle.new();
+    this.resetFindList();
+    this.findInput.on("change", (_e, cx) => { this.resetFindList(); this.findScroll.scroll_to_item(0); cx.notify(); });
+    this.findInput.on("submit", (_e, cx) => {
+      const found = this.findResults()[this.findIndex];
+      if (found) this.jumpTo(found.item, cx);
+    });
     this.savedDraft = shared(this.draftKey()) ?? shared(`claude-chat.draft.${props()?.terminal}`) ?? "";
     if (this.savedDraft) {
       this.draft.set_value(this.savedDraft);
@@ -605,7 +648,144 @@ export default class ClaudeChat extends View {
     if (name === "usage") this.setUsageOpen(true, cx);
     else if (name === "helpers") this.openBackgroundWindow(null);
     else if (name?.startsWith("background:")) this.openBackgroundWindow(name.slice("background:".length));
+    else if (name === "find") this.openFind(cx);
     else this.setDropOpen(name || null, cx);
+  }
+
+  resetFindList() {
+    this.findIndex = 0;
+    this.findShown = FIND_STEP;
+  }
+
+  openFind(cx) {
+    if (this.drop !== "find") this.setDropOpen("find", cx);
+    this.loadOlder(cx);
+    cx.timer.after(16, () => this.findInput.focus());
+  }
+
+  closeFind(cx) {
+    this.setDropOpen(null, cx);
+    this.draft.focus();
+  }
+
+  findResults() {
+    const items = this.transcript.items;
+    const query = this.findInput.value();
+    if (this.found?.items !== items || this.found.count !== items.length || this.found.query !== query) {
+      const messages = items.filter((i) => i.kind === ItemKind.User || i.kind === ItemKind.Bubble);
+      this.found = { items, count: items.length, query, results: searchItems(messages, query, searchableText) };
+    }
+    return this.found.results;
+  }
+
+  moveFind(step, cx) {
+    const count = Math.min(this.findShown, this.findResults().length);
+    if (count === 0) return;
+    this.findIndex = Math.max(0, Math.min(count - 1, this.findIndex + step));
+    this.findScroll.scroll_to_item(this.findIndex);
+    cx.notify();
+  }
+
+  jumpTo(item, cx) {
+    // An answer of yours shows under the question it answers, not as a message of its own.
+    const { answering, answerOf } = this.answerIndex();
+    const shownId = answering.has(item.id) ? [...answerOf].find(([, answer]) => answer.id === item.id)?.[0] : item.id;
+    const { items } = this.transcript;
+    const index = items.findIndex((i) => i.id === shownId);
+    if (index < 0) return;
+    if (index < this.firstShown || (this.lastShown !== null && index >= this.lastShown)) {
+      this.firstShown = Math.max(0, index - BEFORE_FOUND);
+      this.lastShown = items.length - index > FAR_BACK ? index + SHOWN_STEP : null;
+    }
+    this.isPinned = false;
+    this.foundId = shownId;
+    this.scroll.scroll_to_item((this.firstShown > 0 ? 1 : 0) + index - this.firstShown);
+    this.closeFind(cx);
+    cx.timer.after(FOUND_MS, (cx) => { if (this.foundId === shownId) { this.foundId = null; cx.notify(); } });
+  }
+
+  // A long chat on another Mac opens with only its tail; searching fetches the messages from before it.
+  loadOlder(cx) {
+    if (!this.tailStart || this.transcript.items.length === 0 || this.older === "loading" || this.older === "done") return;
+    const { transcript, path, tailStart } = this;
+    this.older = "loading";
+    cx.spawn(async (cx) => {
+      const isCurrent = () => this.transcript === transcript && this.path === path;
+      try {
+        const older = emptyTranscript();
+        for (let at = 0; at <= tailStart;) {
+          const output = await readCompressed(machineOf(this.terminal), [OLDER_SCRIPT, path, String(at), String(tailStart), String(OLDER_TRIP_BYTES)]);
+          if (!isCurrent()) return;
+          const newline = output.indexOf("\n");
+          const next = Number(output.slice(0, newline));
+          if (!(next > at)) break;
+          at = next;
+          addLines(older, output.slice(newline + 1).split("\n").slice(0, -1));
+        }
+        const messages = older.items.filter((i) => i.kind !== ItemKind.Steps);
+        transcript.items = [...messages, ...transcript.items];
+        this.firstShown += messages.length;
+        if (this.lastShown !== null) this.lastShown += messages.length;
+        this.older = "done";
+        this.measureImages(cx);
+      } catch (error) {
+        if (!isCurrent()) return;
+        this.older = "failed";
+        console.log(`claude-chat: couldn't read the older messages: ${error}`);
+      }
+      cx.notify();
+    });
+  }
+
+  findField(c) {
+    return h_flex().id("find-field").key_context(FIND_CONTEXT).gap(8).px(12).h(36).items_center().rounded(18)
+      .bg(c.field).border_1().border_color(c.blueRing)
+      .on_action("claude-chat-find-up", (_e, cx) => this.moveFind(-1, cx))
+      .on_action("claude-chat-find-down", (_e, cx) => this.moveFind(1, cx))
+      .on_action("claude-chat-find-close", (_e, cx) => this.closeFind(cx))
+      .child(svg("mods/claude-chat/icons/search.svg").size(14).text_color(c.meta))
+      .child(div().flex_1().min_w(0).text_size(14).text_color(c.text).child(Input.new(this.findInput)));
+  }
+
+  findNote() {
+    if (!this.findInput.value().trim()) return "";
+    const count = this.findResults().length;
+    return count === 1 ? "1 message" : `${count} messages`;
+  }
+
+  // Each match is its own child of the list, so the list can scroll to one.
+  findList(c) {
+    const query = this.findInput.value();
+    const results = this.findResults();
+    const line = (text) => div().px(12).py(8).text_size(12).text_color(c.meta).child(text);
+    const row = ({ item, text }, index) => {
+      const isMine = item.kind === ItemKind.User;
+      const model = modelOf(item.model);
+      const pieces = snippetPieces(text, query);
+      return v_flex().id(`find-${item.id}`).w_full().px(12).py(8).gap(2).rounded(12).cursor_pointer()
+        .bg(index === this.findIndex ? c.press : c.canvas).hover((s) => s.bg(c.press))
+        .on_click((_e, cx) => { this.findIndex = index; this.jumpTo(item, cx); })
+        .child(h_flex().gap(6).text_size(11)
+          .child(div().flex_1().font_medium().text_color(isMine ? c.blue : model.color).child(isMine ? "You" : model.name))
+          .child(div().flex_none().text_color(c.meta).child(dayAndClock(item.at))))
+        .child(h_flex().w_full().min_w(0).overflow_hidden().text_size(13).text_color(c.text)
+          .children(pieces.map((piece, i) => div().whitespace_nowrap()
+            .when(i < pieces.length - 1, (el) => el.flex_none())
+            .when(i === pieces.length - 1, (el) => el.min_w(0).truncate())
+            .when(piece.isMatch, (el) => el.font_semibold().rounded(3).bg(`${c.amber}55`))
+            .child(piece.text))));
+    };
+    const more = results.length - this.findShown;
+    return [
+      ...results.slice(0, this.findShown).map(row),
+      more > 0 && h_flex().justify_center().py(6).text_size(12)
+        .child(this.link(c, "find-more", `Show more (${more})`, (cx) => { this.findShown += FIND_STEP; cx.notify(); })),
+      results.length === 0 && this.older !== "loading" && line(query.trim()
+        ? "No messages have all of those words." : "Finds your messages and Claude's replies, not tool steps."),
+      this.older === "loading" && line("Getting the older messages from that Mac…"),
+      this.older === "failed" && h_flex().items_center().child(line("Couldn't get the older messages from that Mac."))
+        .child(this.link(c, "find-retry", "Try again", (cx) => { this.loadOlder(cx); cx.notify(); })),
+    ].filter(Boolean);
   }
 
   setDropOpen(name, cx) {
@@ -633,6 +813,8 @@ export default class ClaudeChat extends View {
       progress: { title: this.activeCard()?.title ?? "Progress", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)),
         body: () => this.progressSheet(c), note: this.activeCard() ? `${this.activeCard().done} of ${this.activeCard().total} done` : "" },
       questions: { title: "Waiting on you", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)), body: () => this.questionsList(c), note: `${this.waitingCount()}` },
+      find: { title: "Search this chat", height: Math.max(460, Math.round((this.size?.height ?? 0) * QUESTIONS_SHEET_SHARE)), body: () => this.findList(c), note: this.findNote(),
+        top: () => this.findField(c), scroll: this.findScroll },
       pins: { title: "Pinned", height: PINS_SHEET_HEIGHT, body: () => this.pinsList(c), note: `${this.pins().length}` },
     }[name];
     if (!spec) return div();
@@ -642,7 +824,9 @@ export default class ClaudeChat extends View {
       .child(h_flex().px(6).items_center()
         .child(div().flex_1().text_size(15).font_semibold().text_color(c.text).child(spec.title))
         .child(div().text_size(11.5).text_color(c.meta).child(spec.note)))
-      .child(v_flex().id(`${name}-list`).max_h(spec.height - 60).overflow_y_scrollbar().child(spec.body()));
+      .when(Boolean(spec.top), (el) => el.child(spec.top()))
+      .child(v_flex().id(`${name}-list`).max_h(spec.height - (spec.top ? 104 : 60)).overflow_y_scrollbar()
+        .when(Boolean(spec.scroll), (el) => el.track_scroll(spec.scroll)).children([spec.body()].flat()));
     const backdrop = div().id("drop-backdrop").absolute().left(0).right(0).top(HEADER_HEIGHT).bottom(0)
       .bg("#00000033").opacity(isDown ? 1 : 0).transition("opacity", SHEET_MS)
       .on_click((_e, cx) => this.setDropOpen(null, cx));
@@ -679,6 +863,7 @@ export default class ClaudeChat extends View {
     const size = Number(result.stdout);
     if (result.code !== 0 || !(size > REMOTE_TAIL_BYTES)) return;
     this.bytesRead = size - REMOTE_TAIL_BYTES;
+    this.tailStart = this.bytesRead;
     this.isSkippingPartialLine = true;
   }
 
@@ -713,6 +898,7 @@ export default class ClaudeChat extends View {
       this.path = path;
       this.transcript = emptyTranscript();
       this.bytesRead = 0;
+      Object.assign(this, { tailStart: 0, older: null, lastShown: null });
       if (!machineOf(this.terminal)) this.watch(cx, path);
     }
     this.isLoading = true;
@@ -730,6 +916,7 @@ export default class ClaudeChat extends View {
         this.readAt = Date.now();
         this.transcript = target;
         if (isFirstLoad) this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
+        if (isFirstLoad && this.drop === "find") this.loadOlder(cx);
         this.settlePending();
         this.measureImages(cx);
         this.syncPaneName();
@@ -763,12 +950,19 @@ export default class ClaudeChat extends View {
   // The conversation's last child is an empty marker, so revealing it shows the true bottom: the typing dots,
   // a question card and the reply's footer included.
   scrollToEnd() {
+    this.showLatest();
     this.isPinned = true;
     this.stickToBottom();
   }
 
+  showLatest() {
+    if ((this.lastShown ?? null) === null) return;
+    this.lastShown = null;
+    this.firstShown = Math.max(0, this.transcript.items.length - SHOWN_STEP);
+  }
+
   stickToBottom() {
-    if (this.isPinned && this.childCount > 0) this.scroll.scroll_to_item(this.childCount - 1);
+    if (this.isPinned && (this.lastShown ?? null) === null && this.childCount > 0) this.scroll.scroll_to_item(this.childCount - 1);
   }
 
   // Pinned while the reader is at the bottom; scrolling up to read unpins it until they scroll back down.
@@ -779,7 +973,7 @@ export default class ClaudeChat extends View {
   visibleItems() {
     const pending = this.pending.map((p) => ({ kind: ItemKind.User, id: p.id, text: p.text, at: p.at, isPending: true, isFailed: p.isFailed, isRetrying: p.isRetrying, isMidTurn: p.isMidTurn }));
     const held = this.held.map((h) => ({ kind: ItemKind.User, id: h.id, text: h.text, at: h.at, isHeld: true }));
-    return [...this.transcript.items, ...pending, ...held].slice(this.firstShown ?? 0);
+    return [...this.transcript.items, ...pending, ...held].slice(this.firstShown ?? 0, this.lastShown ?? undefined);
   }
 
   isAtBottom() {
@@ -1799,6 +1993,7 @@ export default class ClaudeChat extends View {
     return v_flex().id("root").size_full().bg(c.canvas).text_color(c.text).text_size(14).font_family(SYSTEM_FONT)
       .on_drop((event, cx) => this.attach(event.paths, cx))
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .key_context(CHAT_CONTEXT).on_action("claude-chat-find", (_e, cx) => this.openFind(cx))
       .relative()
       .child(this.header(c, status))
       .child(this.conversation(c, status))
@@ -1870,6 +2065,8 @@ export default class ClaudeChat extends View {
       .when(this.helpers().length + this.scripts().length > 0, (el) => el.child(this.helpersButton(c)))
       .when(this.hasShelf(), (el) => el.child(this.iconButton(c, "links-toggle", "mods/claude-chat/icons/git-pull-request.svg",
         "Pull requests and links", this.drop === "links", (cx) => this.toggleDrop("links", cx))))
+      .child(this.iconButton(c, "find-toggle", "mods/claude-chat/icons/search.svg", "Search this chat (⌘F)",
+        this.drop === "find", (cx) => (this.drop === "find" ? this.closeFind(cx) : this.openFind(cx))))
       .child(this.iconButton(c, "new-shell", "mods/claude-chat/icons/square-terminal.svg", "Shell in this folder",
         Boolean(this.shell && this.openSheetId(this.shell)), (cx) => this.toggleShell(cx)))
       .child(this.iconButton(c, "under-the-hood", "mods/claude-chat/icons/eye.svg", "Under the hood: the real terminal",
@@ -1973,20 +2170,31 @@ export default class ClaudeChat extends View {
 
   conversation(c, status) {
     const items = this.visibleItems();
-    const hidden = this.transcript.items.length + this.pending.length + this.held.length - items.length;
-    const rows = items.map((item, index) => this.withRunFooter(c, this.row(c, item, items[index - 1], items[index + 1]), items, index, status));
+    const total = this.transcript.items.length + this.pending.length + this.held.length;
+    const hidden = Math.min(this.firstShown ?? 0, total);
+    const later = total - hidden - items.length;
+    const rows = items.map((item, index) => this.withRunFooter(c, this.row(c, item, items[index - 1], items[index + 1]), items, index, status))
+      .map((row, index) => (this.foundId && items[index].id === this.foundId ? div().w_full().rounded(14).bg(`${c.amber}33`).child(row) : row));
+    const laterRow = h_flex().id("later").justify_center().gap(6).py(8).text_size(12)
+      .child(this.link(c, "show-later", `Show later messages (${later})`, (cx) => {
+        this.lastShown = later > SHOWN_STEP ? this.lastShown + SHOWN_STEP : null;
+        this.isPinned = false;
+        cx.notify();
+      }))
+      .child(this.link(c, "back-to-latest", "Back to the latest", (cx) => { this.scrollToEnd(); cx.notify(); }));
     const earlier = h_flex().id("earlier").justify_center().py(8).text_size(12).text_color(c.blue).cursor_pointer()
       .on_click((_e, cx) => { this.firstShown = Math.max(0, (this.firstShown ?? 0) - SHOWN_STEP); this.isPinned = false; cx.notify(); })
       .child(`Show earlier messages (${hidden})`);
     const isBackgroundOnly = status === "working" && this.transcript.isTurnOver;
     const isTyping = status === "working" && !isBackgroundOnly;
     const hasCard = Boolean(this.currentRequest()) || this.hasScreenDialog();
-    this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (isTyping || isBackgroundOnly ? 1 : 0) + (hasCard ? 1 : 0) + 1;
+    this.childCount = (this.error ? 1 : 0) + (hidden > 0 ? 1 : 0) + rows.length + (later > 0 ? 1 : 0) + (isTyping || isBackgroundOnly ? 1 : 0) + (hasCard ? 1 : 0) + 1;
     return v_flex().id("conversation").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
       .px(14).pt(8).pb(10)
       .on_scroll_wheel((_e, cx) => this.notePosition(cx))
       .when(hidden > 0, (el) => el.child(earlier))
       .children(rows)
+      .when(later > 0, (el) => el.child(laterRow))
       .when(isTyping, (el) => el.child(this.typing(c)))
       .when(isBackgroundOnly, (el) => el.child(div().mt(6).text_size(12).text_color(c.meta).child("Claude's done · a background command is still running")))
       .when(hasCard, (el) => el.child(this.liveDialogCard(c, "chat")))
