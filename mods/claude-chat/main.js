@@ -2457,14 +2457,14 @@ export default class ClaudeChat extends View {
     const markdown = (key, text) => TextView.markdown(`dn-${item.id}-${key}`, linkTickets(text, this.ticketConfig())).selectable(true);
     const answer = question?.answer ? splitReply(question.answer.text).body.trim() : null;
     const isChecked = Boolean(done.check) && Boolean(question?.isAnswered);
-    const seen = isChecked ? { ...done, checked: [...done.checked, `Seen by you${answer ? `: ${answer}` : ""}`] } : done;
-    const chips = this.doneChips(c, seen);
-    const checkRow = done.check && !isChecked
-      ? v_flex().mx(12).mb(8).px(11).py(8).rounded(12).border_2().border_color(c.blue)
+    const chips = this.doneChips(c, done);
+    const checkRow = done.check
+      ? v_flex().mx(12).mb(8).px(11).py(8).rounded(12).border_2().border_color(isChecked ? c.hairline : c.blue)
         .child(h_flex().gap(8).items_start()
-          .child(div().flex_none().pt(1).text_size(10.5).font_semibold().text_color(c.blue).child("YOUR CHECK"))
+          .child(div().flex_none().pt(1).text_size(10.5).font_semibold().text_color(isChecked ? c.green : c.blue).child(isChecked ? "YOU CHECKED" : "YOUR CHECK"))
           .child(div().flex_1().min_w(0).text_size(13.5).text_color(c.text).child(markdown("chk", done.check))))
-        .child(this.optionButtons(c, item, options, false, null))
+        .when(options.length > 0 || !isChecked, (el) => el.child(this.optionButtons(c, item, options, isChecked, answer)))
+        .when(isChecked && !options.includes(answer ?? ""), (el) => el.child(div().pt(4).text_size(13).text_color(c.text).child(`You: ${answer ?? "answered"}`)))
       : null;
     const check = (size, tint) => div().flex_none().size(size).rounded(size / 2).bg(tint).flex().items_center().justify_center()
       .child(svg("mods/claude-chat/icons/check.svg").size(size * 0.6).text_color(MESSAGE_TEXT));
@@ -2661,13 +2661,19 @@ export default class ClaudeChat extends View {
     if (this.answers?.count === items.length) return this.answers;
     const answerOf = new Map();
     const answering = new Set();
+    const settled = new Set();
     const open = [];
+    let sinceLastMessage = [];
     for (const item of items) {
       if (item.kind === ItemKind.Bubble && splitMarkers(item.text).isQuestion) {
-        open.push({ item, snippet: snippetOf(item.text), options: splitMarkers(item.text).options });
+        const question = { item, snippet: snippetOf(item.text), options: splitMarkers(item.text).options };
+        open.push(question);
+        sinceLastMessage.push(question);
         continue;
       }
       if (item.kind !== ItemKind.User) continue;
+      const asked = sinceLastMessage;
+      sinceLastMessage = [];
       if (parsePluginMessage(item.text)) {
         open.push({ item, snippet: snippetOf(item.text), options: PLUGIN_OPTIONS });
         continue;
@@ -2675,11 +2681,13 @@ export default class ClaudeChat extends View {
       const { quote, body } = splitReply(item.text);
       const question = [...open].reverse().find((q) => !answerOf.has(q.item.id)
         && (sameSnippet(quote, q.snippet) || (!quote && q.options.includes(body.trim()))));
+      // A plain message right after a turn's questions is the answer to them, even without replying to one.
+      if (!question && !quote) asked.filter((q) => !answerOf.has(q.item.id)).forEach((q) => settled.add(q.item.id));
       if (!question) continue;
       answerOf.set(question.item.id, item);
       answering.add(item.id);
     }
-    this.answers = { count: items.length, answerOf, answering };
+    this.answers = { count: items.length, answerOf, answering, settled };
     return this.answers;
   }
 
@@ -2700,7 +2708,8 @@ export default class ClaudeChat extends View {
     const snippet = snippetOf(item.text);
     const options = item.kind === ItemKind.User ? PLUGIN_OPTIONS : splitMarkers(item.text).options;
     const answer = this.answerIndex().answerOf.get(item.id) ?? null;
-    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id) || this.isCardSuperseded(item);
+    const isDismissed = (shared(questionsDoneKey(this.terminal)) ?? []).includes(item.id) || this.isCardSuperseded(item)
+      || this.answerIndex().settled.has(item.id);
     return { isAnswered: Boolean(answer) || isDismissed, answer, snippet, options };
   }
 
