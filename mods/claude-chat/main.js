@@ -145,10 +145,10 @@ const RAIL_HEADER_HEIGHT = 56;
 const REPLY_LINE = /^> ↩ ([^\n]+)\n+/;
 const REPLY_SNIPPET_CHARS = 70;
 // Marker lines Claude can open a bubble with: "> ↩ <quote>" (a reply), "> ❗" (important), "> 📌 <title>" (pinned).
-const MARKER_LINE = /^> (↩|❗|📌|📋|☑|🧭|✉️?|❓|→|⏳|✅|💭) ?([^\n]*)(?:\n+|$)/;
+const MARKER_LINE = /^> (↩|❗|📌|📋|☑|🧭|✉️?|❓|→|⏳|✅|💭|✓|✔️?) ?([^\n]*)(?:\n+|$)/;
 const OPTION_LINE = /^> → ([^\n]+)\n?/gm;
 const parseMarkers = (text) => {
-  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null, updates: [], status: null, draftTo: null };
+  const marks = { quote: null, isImportant: false, pin: null, isQuestion: false, options: [], isProgress: false, isDone: false, isAside: false, card: null, updates: [], status: null, draftTo: null, settles: [] };
   const lead = [];
   let body = text;
   for (let match = body.match(MARKER_LINE); match; match = body.match(MARKER_LINE)) {
@@ -160,6 +160,8 @@ const parseMarkers = (text) => {
       marks.status = match[2].trim() || "Status";
       marks.pin = marks.pin ?? marks.status;
     }
+    // "> ✓ <the start of an earlier question>": the agent says that question no longer needs an answer.
+    if ((match[1] === "✓" || match[1].startsWith("✔")) && match[2].trim()) marks.settles = [...marks.settles, match[2].trim()];
     if (match[1].startsWith("✉")) marks.draftTo = match[2].trim() || "someone";
     if (match[1] === "☑") marks.updates = [...marks.updates, ...parseUpdates(match[2])];
     if (match[1] === "📋") {
@@ -2843,6 +2845,8 @@ export default class ClaudeChat extends View {
     if (isProgress && this.isSuperseded(item)) return this.foldedProgress(c, item, body);
     const { updates } = splitMarkers(item.text);
     if (updates.length > 0 && !body) return this.updateLine(c, item, updates);
+    const { settles } = splitMarkers(item.text);
+    if (settles.length > 0 && !body) return this.settledLine(c, item, settles);
     const question = isQuestion ? this.questionState(item) : null;
     const { card, status, draftTo } = splitMarkers(item.text);
     const done = isDone && !card && !status ? parseDone(body) : null;
@@ -2905,6 +2909,12 @@ export default class ClaudeChat extends View {
     return h_flex().id(`row-${item.id}`).w_full().pl(12).pt(2).gap(5).items_center()
       .child(svg("mods/claude-chat/icons/list-checks.svg").size(11).text_color(c.faint))
       .child(div().max_w(this.bubbleWidth()).truncate().text_size(11).text_color(c.meta).child(text));
+  }
+
+  settledLine(c, item, settles) {
+    return h_flex().id(`row-${item.id}`).w_full().pl(12).pt(2).gap(5).items_center()
+      .child(svg("mods/claude-chat/icons/check.svg").size(11).text_color(c.faint))
+      .child(div().max_w(this.bubbleWidth()).truncate().text_size(11).text_color(c.meta).child(`Settled: ${settles.join(" · ")}`));
   }
 
   findingsPicks(item, findings, question, action) {
@@ -3298,6 +3308,11 @@ export default class ClaudeChat extends View {
     const open = [];
     let sinceLastMessage = [];
     for (const item of items) {
+      // The agent's own "> ✓ <snippet>" settles an earlier question of its that got answered some other way or stopped mattering.
+      for (const snippet of item.kind === ItemKind.Bubble ? splitMarkers(item.text).settles : []) {
+        const question = [...open].reverse().find((q) => !answerOf.has(q.item.id) && !settled.has(q.item.id) && sameSnippet(snippet, q.snippet));
+        if (question) settled.add(question.item.id);
+      }
       if (item.kind === ItemKind.Bubble && splitMarkers(item.text).isQuestion) {
         const question = { item, snippet: snippetOf(item.text), options: splitMarkers(item.text).options };
         open.push(question);

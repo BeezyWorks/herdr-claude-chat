@@ -178,3 +178,17 @@ test("your own latest chats open and draw", { skip: !process.env.MY_TRANSCRIPTS 
   }
   t.diagnostic(`${files.length} chats, slowest first draw ${slowest.toFixed(0)} ms, ${fleet.logs.filter((l) => l.includes("skipped")).length} lines skipped`);
 }));
+
+test("the agent's \"> ✓\" settles its earlier question and shows as one faint line", () => withFleet(async (fleet) => {
+  const { session, window } = await opened(fleet);
+  const long = "> ❓ Should the sheet keep questions from earlier turns around for a long time?";
+  session.write(session.claude(long), session.user("> ↩ other\nhm"), session.claude("> ❓ Which one?"), session.user("> ↩ other\nlater"));
+  await fleet.pass(5000);
+  const waiting = () => window.panel.waitingQuestions().map((q) => q.item.text);
+  assert.deepEqual(waiting(), ["> ❓ Which one?", long]);
+  session.write(session.claude("> ✓ Nothing like it"), session.claude("> ✓ Should the sheet keep questions from earlier turns…"));
+  await fleet.pass(5000);
+  assert.deepEqual(waiting(), ["> ❓ Which one?"]);
+  const line = window.panel.transcript.items.at(-1);
+  assert.ok([...walk(window.draw())].some((e) => e.elementId === `row-${line.id}`));
+}));
