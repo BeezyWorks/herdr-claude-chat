@@ -88,6 +88,7 @@ function addUser(transcript, entry) {
 const AGENT_MESSAGE = /<agent-message from="([^"]+)">\n?([\s\S]*?)<\/agent-message>/;
 // Another session writing to this one with `hc send`, which types it into the terminal, so it is logged as if you had.
 const SESSION_MESSAGE = /^<hc from="([^"]+)"[^>]*>([\s\S]*)<\/hc>$/;
+const TERMINAL = /^([\w-]+\/)?t[0-9a-z]+$/;
 const REPORT_INTRO = /^\[Subagent hand-back\][\s\S]*?The report follows:\n/;
 
 function addAgentMessage(transcript, raw, entry) {
@@ -99,7 +100,7 @@ function addAgentMessage(transcript, raw, entry) {
   const key = `${agentId}:${text}`;
   if (transcript.seenAgentMessages.has(key)) return true;
   transcript.seenAgentMessages.add(key);
-  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `agent-${entry.timestamp}-${agentId}`, agentId, text, at: entry.timestamp });
+  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `agent-${entry.timestamp}-${agentId}`, agentId, source: "subagent", text, at: entry.timestamp });
   return true;
 }
 
@@ -113,18 +114,23 @@ function addCrossSessionMessage(transcript, raw, entry) {
   if (!match) return false;
   const [, from, inner] = match;
   const body = inner.trim();
+  // The sender's socket is named after its process, which is how its terminal can be found.
+  const pid = Number(text.match(/<cross-session-message\b[^>]*?\bfrom="uds:[^"]*?\/(\d+)\.sock"/)?.[1]) || null;
   transcript.seenAgentMessages ??= new Set();
   const key = `${from}:${body}`;
   if (transcript.seenAgentMessages.has(key)) return true;
   transcript.seenAgentMessages.add(key);
-  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `session-${entry.timestamp}-${from}`, agentId: from, text: body, at: entry.timestamp });
+  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid ?? `session-${entry.timestamp}-${from}`, agentId: from, source: "chat", pid, text: body, at: entry.timestamp });
   return true;
 }
 
 function addSessionMessage(transcript, raw, entry) {
   const match = unwrapTyped(raw.replace(REMINDER, "")).trim().match(SESSION_MESSAGE);
   if (!match) return false;
-  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid, agentId: match[1], text: unwrapTyped(match[2]).trim(), at: entry.timestamp });
+  // `hc send` signs with the sender's terminal ("t2x"), sometimes followed by its name ("t3 lead").
+  const [first, ...rest] = match[1].split(" ");
+  const terminal = TERMINAL.test(first) ? first : null;
+  transcript.items.push({ kind: ItemKind.Agent, id: entry.uuid, agentId: terminal ? rest.join(" ") || terminal : match[1], source: "chat", terminal, text: unwrapTyped(match[2]).trim(), at: entry.timestamp });
   return true;
 }
 
